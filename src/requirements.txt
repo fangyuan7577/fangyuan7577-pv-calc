@@ -1,0 +1,6 @@
+# Python 3.13 验证通过（Linux 开发 + Windows 打包同版本）
+numpy-financial==1.0.0
+PySide6==6.8.0
+matplotlib==3.9.2
+pytest==8.3.3
+pyinstaller==6.11.1
