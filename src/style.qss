@@ -1,0 +1,82 @@
+/* style.qss */
+QMainWindow {
+    background-color: #f5f7fa;
+}
+
+QGroupBox {
+    font-weight: bold;
+    border: 1px solid #dcdfe6;
+    border-radius: 6px;
+    margin-top: 12px;
+    background-color: #ffffff;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    padding: 0 5px;
+    color: #303133;
+}
+
+QLabel {
+    color: #606266;
+}
+
+QLineEdit, QDoubleSpinBox, QSpinBox {
+    border: 1px solid #dcdfe6;
+    border-radius: 4px;
+    padding: 4px 8px;
+    background-color: #ffffff;
+    selection-background-color: #409eff;
+}
+
+QLineEdit:focus, QDoubleSpinBox:focus {
+    border: 1px solid #409eff;
+}
+
+QPushButton {
+    background-color: #ffffff;
+    border: 1px solid #dcdfe6;
+    border-radius: 4px;
+    padding: 6px 16px;
+    color: #606266;
+}
+
+QPushButton:hover {
+    color: #409eff;
+    border-color: #c6e2ff;
+    background-color: #ecf5ff;
+}
+
+QPushButton:pressed {
+    color: #3a8ee6;
+    border-color: #3a8ee6;
+}
+
+/* 计算按钮给个强调色 */
+QPushButton#btnCalc {
+    background-color: #409eff;
+    color: white;
+    border: none;
+    font-weight: bold;
+}
+QPushButton#btnCalc:hover {
+    background-color: #66b1ff;
+}
+QPushButton#btnCalc:pressed {
+    background-color: #3a8ee6;
+}
+
+QTextEdit, QListWidget {
+    border: 1px solid #dcdfe6;
+    border-radius: 4px;
+    background-color: #ffffff;
+    font-family: "Consolas", "Microsoft YaHei";
+}
+
+QSplitter::handle {
+    background-color: #dcdfe6;
+}
+QSplitter::handle:horizontal {
+    width: 2px;
+}

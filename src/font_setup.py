@@ -4,8 +4,9 @@ import matplotlib
 from matplotlib import font_manager
 CANDIDATES = [
     "Microsoft YaHei",      # Windows
-    "SimHei",               # Windows 常见
-    "Noto Sans CJK SC",     # Linux 装 fonts-noto-cjk 后
+    "SimHei",               # Windows
+    "Noto Sans CJK SC",     # Linux (中文)
+    "Noto Sans CJK JP",     # Linux (日文合集，包含所有汉字)
     "WenQuanYi Micro Hei",  # Linux 备选
 ]
 def setup_chinese_font() -> str | None:
