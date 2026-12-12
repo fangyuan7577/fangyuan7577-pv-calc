@@ -1,0 +1,31 @@
+# ===== Python =====
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.pytest_cache
+
+# ===== 虚拟环境 =====
+.venv/
+.venv-wsl/
+venv/
+env/
+ENV/
+
+# ===== 本地数据库 / 运行产物 =====
+*.db
+*.sqlite
+*.sqlite3
+projects.db
+backup*.db
+
+# ===== PyInstaller 构建产物 =====
+build/
+dist/
+*.manifest
+
+# ===== 编辑器 / 系统 =====
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
