@@ -124,7 +124,7 @@ class MainWindow(QMainWindow):
     def __init__(self, db_path: Path | str | None = None):
         super().__init__()
         self.db_path = Path(db_path) if db_path else DB_PATH
-        self.setWindowTitle("光伏项目收益测算器 v1.0")
+        self.setWindowTitle("光伏项目收益测算器 v2.0")
         self.resize(1150, 760)
 
         setup_chinese_font()
@@ -634,7 +634,7 @@ class MainWindow(QMainWindow):
     def _show_about(self):
         QMessageBox.about(
             self, "关于",
-            "光伏项目收益测算器 v1.0\n\n"
+            "光伏项目收益测算器 v2.0\n\n"
             "专业的新能源前期测算工具。\n"
             "基于 PySide6 + Matplotlib 构建。"
         )
