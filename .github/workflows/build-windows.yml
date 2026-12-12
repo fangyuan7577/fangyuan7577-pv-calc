@@ -4,6 +4,8 @@ on:
   push:
     branches:
       - master
+    tags:
+      - "v*"
   workflow_dispatch:   # 允许在 GitHub 网页上手动点击触发
 
 jobs:
@@ -14,10 +16,10 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Set up Python 3.11
+      - name: Set up Python 3.13
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.13"
 
       - name: Install dependencies
         run: |
@@ -34,3 +36,14 @@ jobs:
           name: pv-calc-windows
           path: dist/pv-calc.exe
           if-no-files-found: error
+
+      # 当推送 tag（v*）时，创建 GitHub Release 并把 exe 作为附件直接供下载
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: dist/pv-calc.exe
+          fail_on_unmatched_files: true
+          generate_release_notes: true

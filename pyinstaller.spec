@@ -2,90 +2,114 @@
 # -*- mode: python ; coding: utf-8 -*-
 
 import sys
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
-
-block_cipher = None
+from PyInstaller.utils.hooks import (
+    collect_data_files, collect_submodules, collect_all,
+)
 
 # 1. 强制收集 Matplotlib 的全部数据文件（字体、样式、matplotlibrc 等）
 # 这是防止打包后图表变方块或报错的关键
 datas = collect_data_files('matplotlib')
 
-# 2. 手动添加你的 QSS 样式表和电价 JSON 数据
-# 假设它们在 src 目录下，打包后会被放到 _MEIPASS/src/ 下
+# 2. 手动添加 QSS 样式表和电价 JSON 数据
+# 打包后会被放到 _MEIPASS/src/ 下（与 resource_path 的 _MEIPASS/src 对齐）
 datas += [
     ('src/style.qss', 'src'),
     ('src/style_dark.qss', 'src'),
     ('src/pricing_data.json', 'src'),
 ]
 
-# 3. 隐藏导入，防止 PyInstaller 静态分析遗漏动态导入的模块
+# 3. 关键修复：彻底收集 PySide6 的二进制、数据与子模块。
+#    PySide6 的 Qt DLL / 插件（platforms/qwindows.dll 等）是二进制而非纯 Python，
+#    仅靠 hiddenimports 不足以打包，必须 collect_all，否则运行时报
+#    ModuleNotFoundError: No module named 'PySide6'。
+pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all('PySide6')
+datas += pyside_datas
+binaries = pyside_binaries
+
+# 3.1 关键修复：numpy 2.x 的子模块（如 numpy._core._exceptions）不会被 PyInstaller
+#     自动扫描到，导致打包后 ImportError: No module named 'numpy._core._exceptions'。
+#     用 collect_all('numpy') 把 numpy 的数据、二进制与全部子模块一并收进来。
+numpy_datas, numpy_binaries, numpy_hiddenimports = collect_all('numpy')
+datas += numpy_datas
+binaries += numpy_binaries
+
+# 4. 隐藏导入：matplotlib 的 Qt 后端 + PySide6 核心模块
 hiddenimports = collect_submodules('matplotlib.backends.backend_qtagg')
+hiddenimports += collect_submodules('matplotlib.backends.backend_qt')
+hiddenimports += pyside_hiddenimports
+hiddenimports += numpy_hiddenimports
 hiddenimports += [
     'PySide6.QtCore',
     'PySide6.QtGui',
     'PySide6.QtWidgets',
+    'shiboken6',
 ]
 
 a = Analysis(
-    ['src/main_window.py'],  # 你的入口脚本
-    pathex=['src'],          # 加入 src 搜索路径，确保能解析 calculator/validators 等同目录模块
-    binaries=[],
+    ['src/main_window.py'],  # 入口脚本
+    pathex=['src'],          # 让同目录模块（calculator/validators/prices…）可被解析
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[
-        # 4. 极致瘦身：排除 PySide6 中你没用到的巨型模块
+        # 瘦身：排除确实没用到的 PySide6 巨型模块（绝不排除 PySide6 本体）
         'PySide6.QtQml',
         'PySide6.QtQuick',
         'PySide6.QtQuickWidgets',
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
+        'PySide6.QtWebEngineQuick',
         'PySide6.Qt3DCore',
         'PySide6.Qt3DRender',
+        'PySide6.Qt3DAnimation',
         'PySide6.QtDesigner',
         'PySide6.QtHelp',
         'PySide6.QtTest',
         'PySide6.QtMultimedia',
+        'PySide6.QtMultimediaWidgets',
         'PySide6.QtSql',
         'PySide6.QtCharts',
         'PySide6.QtDataVisualization',
-        # 排除其他可能被误引入的 GUI 库和重型库
+        'PySide6.QtPdf',
+        'PySide6.QtPdfWidgets',
+        # 其他 GUI/重型库
         'tkinter',
         'PyQt5',
         'PyQt6',
         'PySide2',
         'scipy',
         'pandas',
-        'PIL',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,
-    cipher=block_cipher,
     noarchive=False,
 )
-pyz = PYZ(a.pure, a.zipped_data, cipher=block_cipher)
+
+# 5. PyInstaller 6.x 标准 onefile：PYZ 只吃 a.pure；
+#    EXE 传 a.binaries / a.datas（不再有 a.zipfiles，也不再传 cipher）。
+pyz = PYZ(a.pure)
 
 exe = EXE(
     pyz,
     a.scripts,
     a.binaries,
-    a.zipfiles,
     a.datas,
     [],
-    name='pv-calc',  # 生成的 exe 名称
+    name='pv-calc',          # 生成的 exe 名称
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
-    upx=True,        # 启用 UPX 压缩，进一步减小体积
+    upx=False,               # 关闭 UPX：避免 Qt DLL 被压缩后加载失败 / 杀软误报
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=False,   # GUI 程序，不显示黑色控制台窗口
+    console=False,           # GUI 程序，不显示黑色控制台窗口
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,       # 如果有图标，可以加上图标路径，如 'src/icon.ico'
+    icon=None,               # 如有图标可写 'src/icon.ico'
 )
