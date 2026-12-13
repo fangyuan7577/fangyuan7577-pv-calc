@@ -1,0 +1,52 @@
+name: Build Windows EXE
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:   # 允许在 GitHub 网页上手动点击触发
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    # 关键：GITHUB_TOKEN 默认只读，创建 Release/上传附件需要 contents: write
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r src/requirements-lock.txt
+          pip install pyinstaller
+
+      - name: Build with PyInstaller
+        run: pyinstaller --clean --noconfirm pyinstaller.spec
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pv-calc-windows
+          path: dist/pv-calc.exe
+          if-no-files-found: error
+
+      # 当推送 tag（v*）时，创建 GitHub Release 并把 exe 作为附件直接供下载
+      - name: Publish to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          files: dist/pv-calc.exe
+          fail_on_unmatched_files: true

@@ -1,0 +1,538 @@
+/* ============================================================
+   style.qss —— 浅色 · 扁平化主题（柔和白 + 低对比，护眼不刺眼）
+   主色调（3 种以内）：
+     1) 主色   蓝  #2563eb（强调 / 焦点 / 选中）
+     2) 中性   灰  #f5f5f4~#1e293b（背景 / 文本 / 描边）
+     3) 辅助   红  #ef4444（仅错误态，与 main_window 内联红框同色系）
+
+   降低刺眼感的做法（仍然是白色系，不是灰底）：
+     - 窗口/面板用中性柔白 #f5f5f4（亮度 0.91，纯白是 1.00，降 9% 眩光）
+     - 区块/卡片用近纯白 #fcfcfb，比窗口略亮，形成「白卡片浮在柔白纸上」
+     - 不用偏蓝的 #f4f6f9，保持中性无色偏，避免发青
+     - 描边极浅 #e5e7eb、文字用石板灰 #334155，不用纯黑压眼
+   说明：字体统一由 font_setup.py 负责，QSS 不写死字体名。
+   ============================================================ */
+
+/* ---------- 主窗口 ---------- */
+QMainWindow {
+    background-color: #f5f5f4;
+}
+
+/* 左侧参数面板容器（QScrollArea 及其内部 QWidget）：必须显式上色，
+   否则会露出 Qt 默认浅灰底 #efefef，在区块间隙形成色差。 */
+QScrollArea, QScrollArea > QWidget > QWidget {
+    background-color: #f5f5f4;
+    border: none;
+}
+
+/* ---------- 分组框 ---------- */
+/* 区块用近纯白，浮在柔白窗口底之上，层次靠明度差而非线条 */
+QGroupBox {
+    font-weight: bold;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    margin-top: 14px;
+    padding: 10px 10px 8px 10px;
+    background-color: #fcfcfb;
+}
+
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 12px;
+    padding: 0 6px;
+    color: #1e293b;
+    background-color: #fcfcfb;
+}
+
+/* ---------- 文本标签 ---------- */
+QLabel {
+    color: #334155;
+    background: transparent;
+}
+
+/* ---------- 输入框 / 数值框 / 下拉框 ---------- */
+QLineEdit, QDoubleSpinBox, QSpinBox, QComboBox {
+    border: 1px solid #e5e7eb;
+    border-radius: 6px;
+    padding: 3px 8px;               /* 收紧内边距，降低整体高度 */
+    background-color: #ffffff;
+    color: #1e293b;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+    min-height: 16px;               /* 降低最小高度 */
+}
+
+/* 悬停：描边加深，给轻微反馈 */
+QLineEdit:hover, QDoubleSpinBox:hover, QSpinBox:hover, QComboBox:hover {
+    border: 1px solid #cbd5e1;
+}
+
+/* 聚焦：主色描边 + 柔和光晕（用 accent 边强化） */
+QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QComboBox:focus {
+    border: 1px solid #2563eb;
+    background-color: #ffffff;
+}
+
+QLineEdit:disabled, QDoubleSpinBox:disabled,
+QSpinBox:disabled, QComboBox:disabled {
+    color: #94a3b8;
+    background-color: #f1f5f9;
+    border-color: #e5e7eb;
+}
+
+/* QComboBox 下拉弹出列表：白底 + 深色字 + 淡蓝选中 */
+QComboBox QAbstractItemView {
+    background-color: #ffffff;
+    color: #1e293b;
+    border: 1px solid #e5e7eb;   /* 细浅边框替代默认凸起边框 */
+    border-radius: 6px;
+    outline: 0;                  /* 去掉焦点虚线框 */
+    padding: 4px;
+    selection-background-color: #dbeafe;
+    selection-color: #1d4ed8;
+}
+
+QComboBox QAbstractItemView::item {
+    min-height: 22px;
+    padding: 4px 8px;
+    border-radius: 4px;
+    color: #1e293b;
+    background: transparent;
+}
+
+/* hover / 键盘高亮 */
+QComboBox QAbstractItemView::item:selected,
+QComboBox QAbstractItemView::item:hover {
+    background-color: #dbeafe;
+    color: #1d4ed8;
+}
+
+/* 数值框的上下微调按钮 */
+QSpinBox::up-button, QDoubleSpinBox::up-button,
+QSpinBox::down-button, QDoubleSpinBox::down-button {
+    width: 18px;
+    border: none;
+    background: transparent;
+}
+
+QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {
+    background-color: #eff5ff;
+    border-radius: 4px;
+}
+
+/* ---------- 普通按钮 ---------- */
+QPushButton {
+    background-color: #fcfcfb;
+    border: 1px solid #e5e7eb;
+    border-radius: 7px;
+    padding: 7px 18px;
+    color: #334155;
+    min-height: 20px;
+}
+
+QPushButton:hover {
+    color: #2563eb;
+    border-color: #bfdbfe;
+    background-color: #eff5ff;
+}
+
+QPushButton:pressed {
+    color: #1d4ed8;
+    border-color: #1d4ed8;
+    background-color: #dbeafe;
+}
+
+/* 键盘聚焦反馈：用主色内描边 */
+QPushButton:focus {
+    border: 1px solid #2563eb;
+    outline: none;
+}
+
+QPushButton:disabled {
+    color: #94a3b8;
+    border-color: #e5e7eb;
+    background-color: #f1f5f9;
+}
+
+/* 主强调按钮：立即计算 */
+QPushButton#btnCalc {
+    background-color: #2563eb;
+    color: #ffffff;
+    border: 1px solid #2563eb;
+    font-weight: bold;
+}
+
+QPushButton#btnCalc:hover {
+    background-color: #3b82f6;
+    border-color: #3b82f6;
+}
+
+QPushButton#btnCalc:pressed {
+    background-color: #1d4ed8;
+    border-color: #1d4ed8;
+}
+
+QPushButton#btnCalc:focus {
+    border: 1px solid #1d4ed8;
+}
+
+QPushButton#btnCalc:disabled {
+    background-color: #93b4f5;
+    border-color: #93b4f5;
+    color: #ffffff;
+}
+
+/* 恢复默认：普通灰色（与普通按钮一致，略调中性） */
+QPushButton#btnReset {
+    background-color: #fcfcfb;
+    color: #475569;
+    border: 1px solid #e5e7eb;
+}
+QPushButton#btnReset:hover {
+    background-color: #f1f5f9;
+    color: #334155;
+    border-color: #cbd5e1;
+}
+QPushButton#btnReset:pressed {
+    background-color: #e5e7eb;
+    border-color: #cbd5e1;
+}
+
+/* 清空：危险操作，浅红色 */
+QPushButton#btnClear {
+    background-color: #fef2f2;
+    color: #dc2626;
+    border: 1px solid #fecaca;
+}
+QPushButton#btnClear:hover {
+    background-color: #fee2e2;
+    color: #b91c1c;
+    border-color: #fca5a5;
+}
+QPushButton#btnClear:pressed {
+    background-color: #fecaca;
+    border-color: #f87171;
+}
+QPushButton#btnClear:focus {
+    border: 1px solid #dc2626;
+}
+
+/* ---------- 结果摘要卡片 ---------- */
+QFrame#summaryCard {
+    background-color: #fcfcfb;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+}
+QLabel#metricValue {
+    color: #2563eb;
+    font-size: 20px;
+    font-weight: bold;
+}
+QLabel#metricCaption {
+    color: #64748b;
+    font-size: 11px;
+}
+
+/* 指标之间的竖分隔线：极淡，只做视觉分组不抢戏 */
+QFrame#metricSep {
+    background-color: #e5e7eb;
+    border: none;
+    margin: 6px 0;
+}
+
+/* ---------- IRR 红绿灯评级标签 ---------- */
+QLabel#irrBadge {
+    border-radius: 11px;
+    padding: 3px 12px;
+    font-size: 12px;
+    font-weight: bold;
+}
+QLabel#irrBadge[level="excellent"] {
+    background-color: #dcfce7;
+    color: #15803d;
+    border: 1px solid #86efac;
+}
+QLabel#irrBadge[level="good"] {
+    background-color: #fef9c3;
+    color: #a16207;
+    border: 1px solid #fde047;
+}
+QLabel#irrBadge[level="low"] {
+    background-color: #fee2e2;
+    color: #b91c1c;
+    border: 1px solid #fca5a5;
+}
+QLabel#irrBadge[level="unknown"] {
+    background-color: #f1f5f9;
+    color: #64748b;
+    border: 1px solid #e5e7eb;
+}
+
+/* 复制摘要按钮：低调描边按钮，避免与主操作抢注意力 */
+QPushButton#btnCopy {
+    background-color: #fcfcfb;
+    color: #2563eb;
+    border: 1px solid #bfdbfe;
+    padding: 7px 14px;
+}
+QPushButton#btnCopy:hover {
+    background-color: #eff5ff;
+    border-color: #93c5fd;
+}
+QPushButton#btnCopy:pressed {
+    background-color: #dbeafe;
+    border-color: #2563eb;
+}
+
+/* 历史记录“对比”按钮 */
+QPushButton#btnCompare {
+    background-color: #fcfcfb;
+    color: #334155;
+    border: 1px solid #e5e7eb;
+}
+QPushButton#btnCompare:hover {
+    color: #2563eb;
+    border-color: #bfdbfe;
+    background-color: #eff5ff;
+}
+
+/* 演示模式按钮：低调但比普通按钮醒目一点 */
+QPushButton#btnPresent {
+    background-color: #fcfcfb;
+    color: #334155;
+    border: 1px solid #e5e7eb;
+    padding: 7px 14px;
+}
+QPushButton#btnPresent:hover {
+    color: #2563eb;
+    border-color: #bfdbfe;
+    background-color: #eff5ff;
+}
+
+/* 行内校验红字提示 */
+QLabel#inlineError {
+    color: #ef4444;
+    font-size: 11px;
+}
+
+/* ---------- 对话框（二维码等弹窗） ---------- */
+/* 必须显式上色，否则 QDialog 会露出 Qt 默认浅灰 #efefef，与主题背景不符 */
+QDialog {
+    background-color: #f5f5f4;
+}
+
+/* 二维码弹窗 */
+QLabel#qrTitle {
+    color: #1e293b;
+    font-size: 15px;
+    font-weight: bold;
+}
+QLabel#qrHint {
+    color: #64748b;
+    font-size: 12px;
+}
+QLabel#qrText {
+    color: #334155;
+    font-size: 12px;
+    background-color: #fcfcfb;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 10px;
+}
+
+/* 弹窗里的「保存图片」：主按钮风格，蓝色描边 */
+QPushButton#btnQrSave {
+    color: #2563eb;
+    border: 1px solid #bfdbfe;
+    background-color: #eff5ff;
+    padding: 6px 14px;
+}
+QPushButton#btnQrSave:hover {
+    background-color: #dbeafe;
+    border-color: #93c5fd;
+}
+QPushButton#btnQrCopy {
+    padding: 6px 14px;
+}
+
+/* 健康度 / 二维码按钮：与对比按钮同风格的次要操作 */
+QPushButton#btnRadar, QPushButton#btnQrcode {
+    background-color: #fcfcfb;
+    color: #334155;
+    border: 1px solid #e5e7eb;
+    padding: 7px 14px;
+}
+QPushButton#btnRadar:hover, QPushButton#btnQrcode:hover {
+    color: #2563eb;
+    border-color: #bfdbfe;
+    background-color: #eff5ff;
+}
+
+/* ---------- 菜单栏右上角“深色模式”复选框 ---------- */
+QCheckBox {
+    color: #334155;
+    background: transparent;
+    spacing: 6px;
+    padding: 2px 6px;
+}
+QCheckBox:hover {
+    color: #2563eb;
+}
+QCheckBox::indicator {
+    width: 14px;
+    height: 14px;
+    border: 1px solid #cbd5e1;
+    border-radius: 4px;
+    background-color: #ffffff;
+}
+QCheckBox::indicator:hover {
+    border-color: #2563eb;
+}
+QCheckBox::indicator:checked {
+    background-color: #2563eb;
+    border-color: #2563eb;
+}
+
+/* ---------- 结果文本 / 历史列表 ---------- */
+QTextEdit, QListWidget {
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    background-color: #fcfcfb;
+    color: #1e293b;
+    padding: 8px;
+    selection-background-color: #2563eb;
+    selection-color: #ffffff;
+}
+
+QTextEdit:focus, QListWidget:focus {
+    border: 1px solid #2563eb;
+}
+
+QListWidget::item {
+    padding: 6px 8px;
+    border-radius: 6px;
+    margin: 1px 0;
+    color: #334155;
+}
+
+QListWidget::item:hover {
+    background-color: #eff5ff;
+    color: #1d4ed8;
+}
+
+QListWidget::item:selected {
+    background-color: #2563eb;
+    color: #ffffff;
+}
+
+/* ---------- 分栏拖动条 ---------- */
+QSplitter::handle {
+    background-color: #e5e7eb;
+}
+QSplitter::handle:horizontal {
+    width: 3px;
+}
+QSplitter::handle:hover {
+    background-color: #bfdbfe;
+}
+
+/* ---------- 菜单栏 / 菜单 ---------- */
+/* 菜单栏做成「应用自己的标题区」：略高于窗口底、下边框强调分隔 */
+QMenuBar {
+    background-color: #fcfcfb;
+    border-bottom: 1px solid #e5e7eb;
+    color: #334155;
+    padding: 4px 6px;
+    font-size: 13px;
+}
+QMenuBar::item {
+    padding: 6px 12px;
+    background: transparent;
+    border-radius: 6px;
+    margin: 0 1px;
+}
+QMenuBar::item:selected {
+    background-color: #eff5ff;
+    color: #2563eb;
+}
+QMenuBar::item:pressed {
+    background-color: #dbeafe;
+    color: #1d4ed8;
+}
+
+QMenu {
+    background-color: #fcfcfb;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 4px;
+    color: #334155;
+}
+QMenu::item {
+    padding: 6px 22px 6px 14px;
+    border-radius: 5px;
+}
+QMenu::item:selected {
+    background-color: #eff5ff;
+    color: #2563eb;
+}
+QMenu::separator {
+    height: 1px;
+    background-color: #e5e7eb;
+    margin: 4px 6px;
+}
+
+/* ---------- 状态栏 ---------- */
+QStatusBar {
+    background-color: #fcfcfb;
+    border-top: 1px solid #e5e7eb;
+    color: #64748b;
+}
+QStatusBar::item {
+    border: none;
+}
+
+/* ---------- 图表画布：与界面同底色，保持留白一致 ---------- */
+FigureCanvasQTAgg {
+    background-color: #ffffff;
+}
+
+/* ---------- 滚动条（细扁平风格） ---------- */
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background-color: #cbd5e1;
+    border-radius: 5px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover {
+    background-color: #94a3b8;
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical,
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    height: 0;
+    background: transparent;
+}
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 0;
+}
+QScrollBar::handle:horizontal {
+    background-color: #cbd5e1;
+    border-radius: 5px;
+    min-width: 28px;
+}
+QScrollBar::handle:horizontal:hover {
+    background-color: #94a3b8;
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal,
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    width: 0;
+    background: transparent;
+}
