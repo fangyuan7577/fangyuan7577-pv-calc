@@ -1,0 +1,50 @@
+# .gitattributes —— 统一换行符与二进制识别
+#
+# 目的：
+#   - 仓库内统一用 LF 存储（跨平台协作不产生无意义的整文件 diff）
+#   - Windows 工作区检出时自动转成 CRLF（便于用记事本等工具查看）
+#   - 明确标记二进制文件，避免 Git 误做换行转换或文本 diff
+#
+# 注意：本文件应保持 LF；.bat/.cmd/.ps1 例外（Windows 脚本用 CRLF 更稳妥）。
+
+# 默认：自动识别文本，入库转 LF
+* text=auto eol=lf
+
+# ---- 源码与文档：文本，LF 入库 ----
+*.py        text eol=lf
+*.qss       text eol=lf
+*.md        text eol=lf
+*.txt       text eol=lf
+*.json      text eol=lf
+*.spec      text eol=lf
+*.ini       text eol=lf
+*.cfg       text eol=lf
+*.toml      text eol=lf
+.gitignore  text eol=lf
+.gitattributes text eol=lf
+
+# ---- Windows 脚本/配置：CRLF ----
+*.ps1       text eol=crlf
+*.bat       text eol=crlf
+*.cmd       text eol=crlf
+
+# ---- 二进制：不做任何换行转换与文本 diff ----
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.exe       binary
+*.dll       binary
+*.pyd       binary
+*.db        binary
+*.sqlite    binary
+*.sqlite3   binary
+*.zip       binary
+*.7z        binary
+*.pdf       binary
+*.whl       binary
+
+# ---- 语言/统计：避免被计入代码行数 ----
+*.md        linguist-documentation
+releases/** linguist-documentation
