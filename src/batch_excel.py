@@ -133,10 +133,12 @@ def _to_float(value, default: float | None = None) -> float | None:
 
 
 def _build_params(name: str, capacity, hours, price,
-                  investment, opex, years) -> dict | None:
+                  investment, opex, years,
+                  pr=None, d1=None, d2=None) -> dict | None:
     """把一行原始单元格组装成参数字典；必填缺失返回 None。
 
     这是 Excel 与 CSV 两条导入路径共用的唯一组装逻辑，避免两处各写一遍。
+    pr/d1/d2 为可选：表格里若有对应列则采用其值，否则回落到软件默认值。
     """
     name = str(name).strip() if name is not None else ""
     cap = _to_float(capacity)
@@ -154,18 +156,74 @@ def _build_params(name: str, capacity, hours, price,
     yrs = _to_float(years, _DEFAULTS["years"])
     years_i = max(1, min(30, int(round(yrs)) if yrs else int(_DEFAULTS["years"])))
 
+    pr_v = _to_float(pr, _DEFAULTS["pr"])
+    pr_v = _DEFAULTS["pr"] if pr_v is None else pr_v
+    d1_v = _to_float(d1, _DEFAULTS["d1"])
+    d1_v = _DEFAULTS["d1"] if d1_v is None else d1_v
+    d2_v = _to_float(d2, _DEFAULTS["d2"])
+    d2_v = _DEFAULTS["d2"] if d2_v is None else d2_v
+
     return {
         "name": name,
         "capacity": cap,
         "hours": hrs,
-        "pr": _DEFAULTS["pr"],
-        "d1": _DEFAULTS["d1"],
-        "d2": _DEFAULTS["d2"],
+        "pr": pr_v,
+        "d1": d1_v,
+        "d2": d2_v,
         "price": pri,
         "investment": inv,
         "opex": opx,
         "years": years_i,
     }
+
+
+# 表头别名：键为内部字段名，值为可接受的列名（含模板列名与常见写法、英文名）。
+# Excel 导入优先按表头文字匹配这些别名，避免列顺序不同导致数值错配。
+_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
+    "name": ("客户名称", "项目名称", "客户", "项目", "name"),
+    "capacity": ("装机容量(kW)", "装机容量", "装机量", "容量", "capacity"),
+    "hours": ("等效满发小时(h)", "等效满发小时", "日照小时", "小时", "hours"),
+    "price": ("电价(元/kWh)", "电价", "price"),
+    "investment": ("总投资(元)", "总投资", "投资", "investment"),
+    "opex": ("年运维成本(元)", "年运维成本", "运维成本", "opex"),
+    "years": ("测算年限(年)", "测算年限", "年限", "years"),
+    "pr": ("系统效率pr", "pr", "系统效率"),
+    "d1": ("首年衰减率(%)", "首年衰减率", "首年衰减", "d1"),
+    "d2": ("后续年衰减率(%)", "后续年衰减率", "后续衰减", "d2"),
+}
+
+
+def _norm_header(value) -> str:
+    """归一化表头文字：去空格、转小写，便于稳健匹配（不依赖精确大小写/空格）。"""
+    import re
+    if value is None:
+        return ""
+    return re.sub(r"\s+", "", str(value).strip().lower())
+
+
+def _match_header(value) -> str | None:
+    """把一个表头单元格文字匹配成内部字段名，匹配不到返回 None。"""
+    key = _norm_header(value)
+    if not key:
+        return None
+    for field, names in _HEADER_ALIASES.items():
+        if key in {_norm_header(n) for n in names}:
+            return field
+    return None
+
+
+def _looks_like_header(raw: tuple) -> bool:
+    """判断某一行是否像表头：容量/小时/电价等数值列若出现数字，则更像数据行。"""
+    if raw is None:
+        return False
+    for pos in (1, 2, 3):
+        if pos < len(raw):
+            v = raw[pos]
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return False
+            if _to_float(v) is not None:
+                return False
+    return True
 
 
 def read_csv_rows(in_path: str | Path) -> list[dict]:
@@ -218,8 +276,12 @@ def read_csv_rows(in_path: str | Path) -> list[dict]:
 def read_rows(in_path: str | Path) -> tuple[list[dict], list[str]]:
     """读取 Excel，返回 (有效参数列表, 错误说明列表)。
 
-    每行转成一个参数 dict，供 batch_compute 计算；行内缺少必填项或数值非法时，
-    该行被跳过并记录一条错误说明，不影响其余行。
+    列映射策略（关键：避免列顺序不同导致数值错配）：
+    1. 优先按表头文字匹配常见别名（客户名称/装机容量/电价…，见 _HEADER_ALIASES），
+       即使列顺序与模板不同也能正确对应；
+    2. 若首行不像表头（数值列已是数字），视为无表头，按模板列位置读取；
+    3. 表头存在但缺少关键列时，退回按模板列位置读取，保证兼容旧模板。
+    每行缺少必填项或数值非法时跳过并记录错误，不影响其余行。
     """
     src = Path(in_path)
     wb = load_workbook(src, data_only=True, read_only=True)
@@ -232,22 +294,57 @@ def read_rows(in_path: str | Path) -> tuple[list[dict], list[str]]:
     params_list: list[dict] = []
     errors: list[str] = []
 
-    # 跳过表头行，从第 2 行开始读
-    for excel_row, raw in enumerate(rows[1:], start=2):
+    # ---- 识别表头：按文字映射列；否则按位置 ----
+    header_map: dict[str, int] = {}
+    data_start = 0          # 默认把全部行当数据（无表头文件）
+    first = rows[0]
+    if _looks_like_header(first):
+        # 第 1 行是文字表头：无论能否全部映射，它本身都当表头跳过
+        data_start = 1
+        for idx, cell in enumerate(first):
+            field = _match_header(cell)
+            if field and field not in header_map:
+                header_map[field] = idx
+        # 关键列齐全才采用「按表头映射」，否则退化为按位置读
+        if not all(k in header_map for k in _REQUIRED_FIELDS):
+            header_map = {}
+
+    def cell_of(cells: list, field: str, pos_fallback: int):
+        idx = header_map.get(field, pos_fallback if not header_map else -1)
+        if idx < 0 or idx >= len(cells):
+            return None
+        return cells[idx]
+
+    for excel_row, raw in enumerate(rows[data_start:], start=data_start + 1):
         # 整行为空则跳过（模板常见尾部空行）
         if raw is None or all(v is None or str(v).strip() == "" for v in raw):
             continue
 
-        # 按模板列位置取值
-        cells = list(raw) + [None] * (len(TEMPLATE_COLUMNS) - len(raw))
-        name = cells[0]
+        cells = list(raw)
+        # 按模板列位置兜底时的取值（无表头 / 表头不全）
+        padded = cells + [None] * (len(TEMPLATE_COLUMNS) - len(cells))
+        if header_map:
+            name = cell_of(cells, "name", 0)
+            cap = cell_of(cells, "capacity", 1)
+            hrs = cell_of(cells, "hours", 2)
+            pri = cell_of(cells, "price", 3)
+            inv = cell_of(cells, "investment", 4)
+            opx = cell_of(cells, "opex", 5)
+            yrs = cell_of(cells, "years", 6)
+            pr = cell_of(cells, "pr", 7)
+            d1 = cell_of(cells, "d1", 8)
+            d2 = cell_of(cells, "d2", 9)
+        else:
+            name, cap, hrs, pri, inv, opx, yrs = padded[:7]
+            pr = d1 = d2 = None
+
         name = str(name).strip() if name is not None else ""
         if not name:
             errors.append(f"第 {excel_row} 行：客户名称为空，已跳过")
             continue
 
-        p = _build_params(name, cells[1], cells[2], cells[3],
-                          cells[4], cells[5], cells[6])
+        p = _build_params(name, cap, hrs, pri, inv, opx, yrs,
+                          pr=pr, d1=d1, d2=d2)
         if p is None:
             errors.append(
                 f"第 {excel_row} 行（{name}）：装机容量/等效满发小时/电价缺失或非法，已跳过")

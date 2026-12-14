@@ -6,7 +6,7 @@ from pathlib import Path
 
 def _default_db_path() -> Path:
     """
-    开发环境：项目目录下 projects.db
+    开发环境：项目根目录下的 data/ 子文件夹（集中存放历史库/草稿/预设等运行数据）
     打包后(frozen)：Windows 用 %APPDATA%\\光伏测算器\\projects.db
                     Linux 用 ~/.local/share/光伏测算器/projects.db
     """
@@ -15,7 +15,8 @@ def _default_db_path() -> Path:
         base = Path(base) if base else Path.home() / ".local" / "share"
         d = base / "光伏测算器"
     else:
-        d = Path(__file__).parent
+        # __file__ 在 src/ 下，项目根 = 上一级；运行数据统一放 <项目根>/data
+        d = Path(__file__).resolve().parent.parent / "data"
     d.mkdir(parents=True, exist_ok=True)
     return d / "projects.db"
 

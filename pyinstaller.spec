@@ -26,11 +26,16 @@ datas += [
     ('assets/pv-calc.png', 'assets'),
 ]
 
-# 3. 关键修复：彻底收集 PySide6 的二进制、数据与子模块。
-#    PySide6 的 Qt DLL / 插件（platforms/qwindows.dll 等）是二进制而非纯 Python，
-#    仅靠 hiddenimports 不足以打包，必须 collect_all，否则运行时报
-#    ModuleNotFoundError: No module named 'PySide6'。
-pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all('PySide6')
+# 3. 精确收集 PySide6（瘦身关键）。
+#    旧写法 collect_all('PySide6') 会把 WebEngine(154MB)/QML/Quick/Designer/Pdf
+#    等完全用不到的大 DLL 全部打进包里，导致 exe 体积巨大。
+#    本程序只用 QtCore / QtGui / QtWidgets（matplotlib 的 qtagg 后端也只依赖这三个），
+#    因此只收集这三个模块及其依赖，其余巨型模块在 excludes 中显式排除。
+pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all('PySide6.QtCore')
+d2, b2, h2 = collect_all('PySide6.QtGui')
+pyside_datas += d2; pyside_binaries += b2; pyside_hiddenimports += h2
+d3, b3, h3 = collect_all('PySide6.QtWidgets')
+pyside_datas += d3; pyside_binaries += b3; pyside_hiddenimports += h3
 datas += pyside_datas
 binaries = pyside_binaries
 
@@ -71,23 +76,49 @@ a = Analysis(
         # 瘦身：排除确实没用到的 PySide6 巨型模块（绝不排除 PySide6 本体）
         'PySide6.QtQml',
         'PySide6.QtQuick',
+        'PySide6.QtQuick3D',
+        'PySide6.QtQuickControls2',
+        'PySide6.QtQuickTest',
         'PySide6.QtQuickWidgets',
         'PySide6.QtWebEngineCore',
         'PySide6.QtWebEngineWidgets',
         'PySide6.QtWebEngineQuick',
+        'PySide6.QtWebChannel',
+        'PySide6.QtWebSockets',
         'PySide6.Qt3DCore',
         'PySide6.Qt3DRender',
         'PySide6.Qt3DAnimation',
+        'PySide6.Qt3DExtras',
+        'PySide6.Qt3DInput',
+        'PySide6.Qt3DLogic',
         'PySide6.QtDesigner',
+        'PySide6.QtUiTools',
         'PySide6.QtHelp',
         'PySide6.QtTest',
         'PySide6.QtMultimedia',
         'PySide6.QtMultimediaWidgets',
-        'PySide6.QtSql',
+        'PySide6.QtSpatialAudio',
         'PySide6.QtCharts',
         'PySide6.QtDataVisualization',
+        'PySide6.QtGraphs',
+        'PySide6.QtGraphsWidgets',
         'PySide6.QtPdf',
         'PySide6.QtPdfWidgets',
+        'PySide6.QtSql',
+        'PySide6.QtNetworkAuth',
+        'PySide6.QtLocation',
+        'PySide6.QtBluetooth',
+        'PySide6.QtNfc',
+        'PySide6.QtSensors',
+        'PySide6.QtSerialPort',
+        'PySide6.QtSerialBus',
+        'PySide6.QtRemoteObjects',
+        'PySide6.QtScxml',
+        'PySide6.QtStateMachine',
+        'PySide6.QtTextToSpeech',
+        'PySide6.QtHttpServer',
+        # 说明：QtNetwork / QtPositioning / QtOpenGL / QtOpenGLWidgets 不排除，
+        # 因为 QtWidgets/matplotlib 在部分平台可能间接需要它们，保守保留以防崩溃。
         # 其他 GUI/重型库
         'tkinter',
         'PyQt5',
@@ -95,6 +126,17 @@ a = Analysis(
         'PySide2',
         'scipy',
         'pandas',
+        # matplotlib 用不到的可选后端（保留 Agg / qtagg 必需项）
+        'matplotlib.backends.backend_webagg',
+        'matplotlib.backends.backend_webagg_core',
+        'matplotlib.backends.backend_gtk3',
+        'matplotlib.backends.backend_gtk3agg',
+        'matplotlib.backends.backend_gtk4',
+        'matplotlib.backends.backend_gtk4agg',
+        'matplotlib.backends.backend_tkagg',
+        'matplotlib.backends.backend_wx',
+        'matplotlib.backends.backend_wxagg',
+        'matplotlib.backends.backend_nbagg',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

@@ -25,6 +25,27 @@ def _compute(params: dict) -> dict:
     return compute_project(params)
 
 
+def _decay_text(params: dict, year: int) -> str:
+    """逐年明细「衰减率」列文案：第 1 年为首年衰减，其余为后续年逐年衰减。"""
+    d1, d2 = params.get("d1", 0), params.get("d2", 0)
+    if year == 1:
+        return "—" if not d1 else f"{d1:.2f}%（首年）"
+    return f"{d2:.2f}%" if d2 else "0.00%"
+
+
+def _payback_flags(cum: list) -> list[bool]:
+    """逐年「是否回本」：累计现金流首次 >= 0 起标记为已回本。
+
+    口径与 calculator.static_payback 一致（含初始投资回收）。
+    """
+    flags, reached = [], False
+    for c in cum:
+        if not reached and c >= 0:
+            reached = True
+        flags.append(reached)
+    return flags
+
+
 def _ensure_parent(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -78,9 +99,13 @@ def export_csv(params: dict, out_path: str | Path) -> Path:
                     f"{r['irr']*100:.2f}%" if r["irr"] is not None else "无法计算"])
         w.writerow([])
 
-        w.writerow(["年份", "发电量 (kWh)", "净收益 (元)", "累计现金流 (元)"])
-        for i, (g, n, c) in enumerate(zip(r["gens"], r["nets"], r["cum"]), start=1):
-            w.writerow([i, round(g, 2), round(n, 2), round(c, 2)])
+        w.writerow(["年份", "发电量 (kWh)", "衰减率", "净收益 (元)",
+                    "累计现金流 (元)", "是否回本"])
+        flags = _payback_flags(r["cum"])
+        for i, (g, n, c, recovered) in enumerate(
+                zip(r["gens"], r["nets"], r["cum"], flags), start=1):
+            w.writerow([i, round(g, 2), _decay_text(params, i),
+                        round(n, 2), round(c, 2), "已回本" if recovered else "未回本"])
     return out
 
 
@@ -131,10 +156,12 @@ def export_html(params: dict, out_path: str | Path,
         if chart_b64 else ""
     )
 
+    _flags = _payback_flags(r["cum"])
     year_rows = "\n".join(
-        f"<tr><td>{i}</td><td>{g:,.0f}</td><td>{n:,.0f}</td><td>{c:,.0f}</td></tr>"
-        for i, (g, n, c) in enumerate(
-            zip(r["gens"], r["nets"], r["cum"]), start=1)
+        f"<tr><td>{i}</td><td>{g:,.0f}</td><td>{esc(_decay_text(params, i))}</td>"
+        f"<td>{n:,.0f}</td><td>{c:,.0f}</td><td>{'已回本' if rec else '未回本'}</td></tr>"
+        for i, (g, n, c, rec) in enumerate(
+            zip(r["gens"], r["nets"], r["cum"], _flags), start=1)
     )
 
     # ---- 配色：深浅两套，与 style.qss / style_dark.qss 同色系 ----
@@ -314,8 +341,8 @@ def export_html(params: dict, out_path: str | Path,
     <h2>逐年明细</h2>
     <table class="year-table">
       <thead>
-        <tr><th>年份</th><th>发电量 (kWh)</th><th>净收益 (元)</th>
-            <th>累计现金流 (元)</th></tr>
+        <tr><th>年份</th><th>发电量 (kWh)</th><th>衰减率</th><th>净收益 (元)</th>
+            <th>累计现金流 (元)</th><th>是否回本</th></tr>
       </thead>
       <tbody>
         {year_rows}

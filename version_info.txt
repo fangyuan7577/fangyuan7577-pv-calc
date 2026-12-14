@@ -3,8 +3,8 @@
 # 语法必须是 PyInstaller 的 VSVersionInfo 结构，不能随意改字段名。
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(3, 0, 0, 0),
-    prodvers=(3, 0, 0, 0),
+    filevers=(4, 0, 0, 0),
+    prodvers=(4, 0, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -19,12 +19,12 @@ VSVersionInfo(
         [
           StringStruct('CompanyName', 'fangyuan7577'),
           StringStruct('FileDescription', '光伏项目收益测算器'),
-          StringStruct('FileVersion', '3.0.0.0'),
+          StringStruct('FileVersion', '4.0.0.0'),
           StringStruct('InternalName', 'pv-calc'),
           StringStruct('LegalCopyright', 'Copyright (C) 2026 fangyuan7577'),
           StringStruct('OriginalFilename', 'pv-calc.exe'),
           StringStruct('ProductName', '光伏项目收益测算器'),
-          StringStruct('ProductVersion', '3.0.0.0')
+          StringStruct('ProductVersion', '4.0.0.0')
         ])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
