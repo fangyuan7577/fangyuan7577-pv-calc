@@ -52,9 +52,9 @@ from PySide6.QtWidgets import (
     QComboBox, QCheckBox, QGroupBox, QSizePolicy, QListWidget, QListWidgetItem, QMessageBox,
     QLabel, QFrame, QFileDialog, QSplitter, QMenuBar, QStatusBar, QStackedWidget,
     QScrollArea, QAbstractItemView, QDialog, QTabWidget, QTableWidget,
-    QTableWidgetItem, QHeaderView, QInputDialog, QProgressBar,
+    QTableWidgetItem, QHeaderView, QInputDialog, QProgressBar, QToolButton,
 )
-from PySide6.QtCore import Qt, QThread, Signal, QSettings, QEvent, QObject
+from PySide6.QtCore import Qt, QThread, Signal, QSettings, QEvent, QObject, QTimer
 from PySide6.QtGui import (QGuiApplication, QAction, QPixmap, QKeySequence,
                            QIcon, QColor)
 
@@ -62,6 +62,91 @@ import requests
 
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
 from matplotlib.figure import Figure
+
+
+def _add_collapsible_group(owner, layout, key: str, title: str, body,
+                           expanded: bool = False) -> QToolButton:
+    """在 layout 中加入「标题按钮 + 可折叠正文」一组控件（模块级，各面板共用）。
+
+    body 可以是 QLabel，也可以是任何支持 setVisible 的 QWidget（如 QTableWidget）。
+    owner 用于登记同步函数（owner._collapsibles[key]），便于程序化切换状态。
+    """
+    btn = QToolButton()
+    btn.setCheckable(True)
+    btn.setChecked(expanded)
+    btn.setAutoRaise(True)
+    btn.setCursor(Qt.PointingHandCursor)
+    btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+    btn.setStyleSheet(
+        "QToolButton{border:none;color:#94a3b8;font-size:11px;padding:2px;}")
+
+    def _sync(*_a):
+        on = btn.isChecked()
+        body.setVisible(on)
+        arrow = "▾ " if on else "▸ "
+        act = "收起" if on else "展开"
+        btn.setText(f"{arrow}{act}{title}")
+
+    btn.clicked.connect(_sync)
+    if not hasattr(owner, "_collapsibles"):
+        owner._collapsibles = {}
+    owner._collapsibles[key] = _sync
+    layout.addWidget(btn)
+    layout.addWidget(body)
+    _sync()
+    return btn
+
+
+def _build_hourly_profile(obj: dict) -> dict | None:
+    """把 Open-Meteo 逐时响应整理成「12 个月典型日」气象档案。
+
+    按 (月, 小时) 求平均，得到每个月 24 点的辐照/温度/风速典型曲线。
+    没有有效数据时返回 None，调用方据此退回典型日模型。
+    """
+    hourly = (obj or {}).get("hourly") or {}
+    times = hourly.get("time") or []
+    rad = hourly.get("shortwave_radiation") or []
+    temp = hourly.get("temperature_2m") or []
+    wind = hourly.get("wind_speed_10m") or []
+    if not times or not rad:
+        return None
+
+    buckets: dict = {}
+    for i, ts in enumerate(times):
+        try:
+            month = int(str(ts)[5:7])
+            hour = int(str(ts)[11:13])
+        except (ValueError, IndexError):
+            continue
+        g = rad[i] if i < len(rad) else None
+        if g is None:
+            continue
+        t = temp[i] if i < len(temp) else None
+        w = wind[i] if i < len(wind) else None
+        buckets.setdefault((month, hour), []).append(
+            (float(g), float(t) if t is not None else 20.0,
+             float(w) if w is not None else 0.0))
+
+    if not buckets:
+        return None
+    month_names = ["1月", "2月", "3月", "4月", "5月", "6月",
+                   "7月", "8月", "9月", "10月", "11月", "12月"]
+    months = []
+    for m in sorted({k[0] for k in buckets}):
+        irr, tmp, wnd = [], [], []
+        for h in range(24):
+            vals = buckets.get((m, h))
+            if vals:
+                irr.append(round(sum(v[0] for v in vals) / len(vals), 1))
+                tmp.append(round(sum(v[1] for v in vals) / len(vals), 1))
+                wnd.append(round(sum(v[2] for v in vals) / len(vals), 1))
+            else:
+                irr.append(0.0); tmp.append(20.0); wnd.append(0.0)
+        months.append({"month": m, "label": month_names[m - 1],
+                       "irradiance": irr, "temp": tmp, "wind": wnd})
+    if not months:
+        return None
+    return {"months": months, "source": "open-meteo-hourly"}
 
 from calculator import (
     yearly_generation, yearly_net_income, static_payback,
@@ -87,6 +172,8 @@ from decision import (
 import preset_store
 import montecarlo
 import load_storage
+import solar_model
+import applog
 from batch_excel import (
     export_template as export_batch_template,
     read_rows as read_batch_rows,
@@ -123,8 +210,9 @@ class WeatherWorker(QThread):
 
     所有网络请求都在 run() 中执行，绝不占用 UI 主线程；通过信号回传结果/错误。
     """
-    # 成功：city, lat, lon, [每日辐照 kWh/m²], [估算日照小时], [日期], 日均最高温(℃)
-    finished_ok = Signal(str, float, float, list, list, list, float)
+    # 成功：city, lat, lon, [每日辐照 kWh/m²], [估算日照小时], [日期], 日均最高温(℃),
+    #       hourly_profile（逐时气象 12 个月典型日，可为 None）
+    finished_ok = Signal(str, float, float, list, list, list, float, object)
     # 失败：错误信息
     failed = Signal(str)
 
@@ -187,14 +275,30 @@ class WeatherWorker(QThread):
             temp_valid = [t for t in temps if t is not None]
             avg_tmax = (sum(temp_valid) / len(temp_valid)) if temp_valid else 0.0
 
+            # 3) 逐时辐照/温度/风速：驱动光储的季节性与逐时模拟。
+            #    单独请求，失败不阻断主流程（拿不到就退回典型日模型）。
+            hourly_profile = None
+            try:
+                h_resp = requests.get(
+                    "https://api.open-meteo.com/v1/forecast",
+                    params={"latitude": lat, "longitude": lon,
+                            "hourly": "shortwave_radiation,temperature_2m,wind_speed_10m",
+                            "timezone": "auto", "forecast_days": 7},
+                    timeout=self.timeout)
+                h_resp.raise_for_status()
+                hourly_profile = _build_hourly_profile(h_resp.json())
+            except Exception:
+                hourly_profile = None
+
             self.finished_ok.emit(resolved_name, lat, lon,
-                                  rad_kwh, sun_hours, dates, float(avg_tmax))
+                                  rad_kwh, sun_hours, dates, float(avg_tmax),
+                                  hourly_profile)
         except Exception:
             self.failed.emit("网络连接失败或城市不存在")
 
 
 # 当前软件版本号；检查更新时与 GitHub 最新 Release 的 tag 比较
-APP_VERSION = "4.0.0"
+APP_VERSION = "4.1.0"
 GITHUB_OWNER = "fangyuan7577"
 GITHUB_REPO = "fangyuan7577-pv-calc"
 
@@ -256,7 +360,7 @@ class MainWindow(QMainWindow):
     def __init__(self, db_path: Path | str | None = None):
         super().__init__()
         self.db_path = Path(db_path) if db_path else DB_PATH
-        self.setWindowTitle("光伏项目收益测算器 v4.0")
+        self.setWindowTitle("光伏项目收益测算器 v4.1")
         self.resize(1120, 740)
         # 标题栏左上角图标：不设的话会显示 Qt 默认图标
         self._setup_window_icon()
@@ -287,10 +391,14 @@ class MainWindow(QMainWindow):
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)      # 内部控件随宽度自适应
         left_scroll.setWidget(left_widget)
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        # 左栏不出现横向滚动条：宽度按内容最小需求设定，避免左右拖动
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         left_scroll.setFrameShape(QFrame.NoFrame)  # 去掉默认边框，视觉更融合
-        left_scroll.setMinimumWidth(340)
+        # 主界面左栏内容最小需要 375px；纵向滚动条还要占约 14px，
+        # 因此给到 396 才能保证内容不被横向裁切（不出现横向滚动条）
+        left_scroll.setMinimumWidth(396)
+        left_scroll.setMaximumWidth(470)
         # 供“演示模式”隐藏/恢复
         self.left_scroll = left_scroll
         self.splitter = splitter
@@ -299,7 +407,7 @@ class MainWindow(QMainWindow):
         splitter.addWidget(right_widget)
         splitter.setStretchFactor(0, 0)
         splitter.setStretchFactor(1, 1)
-        splitter.setSizes([400, 900])  # 默认左右比例，右图更大
+        splitter.setSizes([396, 904])  # 左栏宽度按内容+纵向滚动条需求
         splitter.setCollapsible(0, False)
 
         # 状态栏
@@ -341,6 +449,11 @@ class MainWindow(QMainWindow):
         if not getattr(self, "_titlebar_applied", False):
             self._titlebar_applied = True
             self._apply_native_titlebar(self.dark_mode)
+        if not getattr(self, "_centered_after_show", False):
+            self._centered_after_show = True
+            # 用单次定时器等布局完成后再居中：__init__ 时窗口还是初始尺寸，
+            # show() 后会被 minimumSizeHint 撑大，只有此时居中才准确。
+            QTimer.singleShot(0, self._center_on_screen)
 
 
     def _build_left_panel(self):
@@ -1026,9 +1139,16 @@ class MainWindow(QMainWindow):
         cur = self.size()
         if cur.width() > max_w or cur.height() > max_h:
             self.resize(min(cur.width(), max_w), min(cur.height(), max_h))
+        # 用 frameGeometry 才能把标题栏/边框算进去，否则会整体偏下
         frame = self.frameGeometry()
         frame.moveCenter(geo.center())
         self.move(frame.topLeft())
+        # 兜底：仍越界（多屏/缩放异常）时把左上角夹回可用区域
+        f2 = self.frameGeometry()
+        nx = max(geo.left(), min(f2.left(), geo.right() - f2.width() + 1))
+        ny = max(geo.top(), min(f2.top(), geo.bottom() - f2.height() + 1))
+        if (nx, ny) != (f2.left(), f2.top()):
+            self.move(nx, ny)
 
     # ---------------- 拖拽导入 CSV / Excel ----------------
     SUPPORTED_DROP_SUFFIXES = (".csv", ".xlsx", ".xlsm")
@@ -2110,7 +2230,8 @@ class MainWindow(QMainWindow):
         self.btn_fetch_weather.setEnabled(True)
         self.btn_fetch_weather.setText("获取当地数据")
 
-    def _on_weather_ok(self, city, lat, lon, rad_kwh, sun_hours, dates, avg_tmax):
+    def _on_weather_ok(self, city, lat, lon, rad_kwh, sun_hours, dates,
+                       avg_tmax, hourly_profile=None):
         """子线程成功回调（主线程）：回填经纬度、辐照等效小时、温度、省-市参考电价。"""
         province = self.province_combo.currentText()
         sel_city = self.city_combo.currentText()
@@ -2119,6 +2240,8 @@ class MainWindow(QMainWindow):
             "radiation_kwh": rad_kwh, "sun_hours": sun_hours, "dates": dates,
             "avg_tmax": avg_tmax,
         }
+        # 逐时气象档案：直接交给光储页驱动季节性/逐时模拟
+        self._hourly_weather = hourly_profile
         # 记录本地的温度，供 on_calc 的温度折损（由 calculator.yearly_generation 承担）
         self._local_temperature = avg_tmax
         print(f"[Open-Meteo] 城市：{city}  经纬度：({lat}, {lon})  日均最高温：{avg_tmax:.1f}℃")
@@ -2162,7 +2285,24 @@ class MainWindow(QMainWindow):
             status = (f"✅ 已成功获取 {sel_city} 气象数据（日照/温度 {avg_tmax:.1f}℃）；"
                       f"未匹配到参考电价，请手动输入")
 
+        # 逐时气象已就绪：标记状态并立即按真实季节曲线重算一次
+        if hourly_profile:
+            n_months = len((hourly_profile or {}).get("months") or [])
+            status += f"　·　已同步 {n_months} 个月典型日逐时数据到光储模拟"
+            try:
+                if getattr(self, "ls_panel", None) is not None:
+                    self.ls_panel.set_hourly_weather(hourly_profile)
+                    self.ls_panel.run()
+            except Exception:
+                pass
         self._toast(status, 8000)
+        try:
+            applog.get_logger().info(
+                "联网取数成功 city=%s lat=%.4f lon=%.4f tmax=%.1f months=%d",
+                city, lat, lon, avg_tmax,
+                len(((hourly_profile or {}).get("months") or [])))
+        except Exception:
+            pass
 
     def _on_weather_failed(self, message):
         self._toast("获取失败", 3000)
@@ -2379,7 +2519,7 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(22, 18, 22, 16)
         lay.setSpacing(10)
 
-        title = QLabel("光伏项目收益测算器 v4.0")
+        title = QLabel("光伏项目收益测算器 v4.1")
         f = title.font(); f.setPointSize(f.pointSize() + 3); f.setBold(True)
         title.setFont(f)
         lay.addWidget(title)
@@ -2888,8 +3028,14 @@ class MainWindow(QMainWindow):
             return
         # 复用现有回填逻辑：_fill_form_from_params 内部已屏蔽信号，回填后统一算一次
         self._fill_form_from_params(preset["params"])
+        # 储能配置/模拟参数也一并回填，避免每次重试都要重填一遍
+        try:
+            if getattr(self, "ls_panel", None) is not None:
+                self.ls_panel.apply_storage(preset.get("storage") or {})
+        except Exception:
+            pass
         self.on_calc()
-        self._toast(f"已应用预设「{name}」并完成计算", 4000)
+        self._toast(f"已应用预设「{name}」并完成计算（含储能配置）", 4000)
 
     def on_manage_presets(self):
         """打开「管理预设」弹窗。"""
@@ -3357,6 +3503,16 @@ class PresetManagerDialog(QDialog):
         raw = {k: cur[k] for k in preset_store.PRESET_KEYS if k in cur}
         return preset_store.sanitize_params(raw)
 
+    def _current_storage(self) -> dict:
+        """取光储页当前储能配置与模拟参数（随预设一起保存，避免每次重填）。"""
+        try:
+            if getattr(self.owner, "ls_panel", None) is not None:
+                return preset_store.sanitize_storage(
+                    self.owner.ls_panel.collect_storage())
+        except Exception:
+            pass
+        return preset_store.sanitize_storage({})
+
     # ---- 操作 a) 保存当前为新预设 ----
     def _save_new(self):
         name, ok = QInputDialog.getText(self, "保存为新预设", "预设名称：")
@@ -3377,10 +3533,12 @@ class PresetManagerDialog(QDialog):
             for p in self.presets:
                 if p["name"] == name:
                     p["params"] = self._current_params()
+                    p["storage"] = self._current_storage()
                     break
         else:
             self.presets.append(
-                {"name": name, "params": self._current_params()})
+                {"name": name, "params": self._current_params(),
+                 "storage": self._current_storage()})
         if self._persist():
             self._refresh_list(name)
             self._toast(f"已保存预设「{name}」")
@@ -3400,6 +3558,7 @@ class PresetManagerDialog(QDialog):
         for p in self.presets:
             if p["name"] == name:
                 p["params"] = self._current_params()
+                p["storage"] = self._current_storage()
                 break
         if self._persist():
             self._refresh_list(name)
@@ -3484,7 +3643,8 @@ class MonteCarloWorker(QThread):
     failed = Signal(str)
 
     def __init__(self, params, price_pct, hours_pct, invest_pct, opex_pct,
-                 n, threshold, dist, seed=None, parent=None):
+                 n, threshold, dist, seed=None, parent=None,
+                 scenario_overrides=None, corr_irradiance_temp=0.0):
         super().__init__(parent)
         self.params = params
         self.price_pct = price_pct
@@ -3495,14 +3655,28 @@ class MonteCarloWorker(QThread):
         self.threshold = threshold
         self.dist = dist
         self.seed = seed
+        self.scenario_overrides = dict(scenario_overrides or {})
+        self.corr_irradiance_temp = max(0.0, min(1.0,
+                                                float(corr_irradiance_temp)))
+        self._cancel = False
+
+    def cancel(self):
+        """请求取消：run_simulation 会在下一轮检查并提前结束。"""
+        self._cancel = True
 
     def run(self):
         try:
+            base = dict(self.params)
+            if self.scenario_overrides:
+                base.update(self.scenario_overrides)
             res = montecarlo.run_simulation(
-                self.params, self.price_pct, self.hours_pct, self.invest_pct,
+                base, self.price_pct, self.hours_pct, self.invest_pct,
                 self.opex_pct, self.n, self.threshold, self.dist,
                 seed=self.seed,
-                progress_cb=lambda done, total: self.progress.emit(done, total))
+                progress_cb=lambda done, total: self.progress.emit(done, total),
+                cancel_cb=lambda: self._cancel,
+                corr_irradiance_temp=self.corr_irradiance_temp)
+            res["scenario_overrides"] = dict(self.scenario_overrides)
             self.finished_ok.emit(res)
         except Exception as e:
             self.failed.emit(str(e))
@@ -3511,9 +3685,9 @@ class MonteCarloWorker(QThread):
 class MonteCarloPanel(QWidget):
     """蒙特卡洛风控沙盘面板（内嵌于「风险模拟」标签页）。
 
-    随机扰动参数，统计 IRR 分布与达标/亏损概率。
+    随机扰动参数，统计 IRR 分布与达标/亏损概率；图表置顶，
+    情景对比 / 敏感性排序 / 分布统计 / 口径说明均可折叠。
     安全约束：不修改主界面参数，不写历史数据库，纯只读模拟。
-    切到本页时由主界面自动调用 start(auto=True) 跑一次。
     """
 
     def __init__(self, owner: "MainWindow", parent=None):
@@ -3521,19 +3695,20 @@ class MonteCarloPanel(QWidget):
         self.owner = owner
         self.dark = bool(getattr(owner, "dark_mode", False))
         self._worker = None
+        self._threads = []
         self._last_result = None
-        # 记录上次自动运行时的参数签名，避免每次切页都重复跑
+        self._scenarios = []
+        self._scen_idx = 0
+        self._scen_results = {}
+        self._finished = False
+        self._compare_mode = False
         self._auto_sig = None
         self._auto_ran = False
-
-        # ---- 取主界面当前参数（只读，不修改） ----
         self._params = owner.collect()
 
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
 
-        # 左右分栏：左侧参数（窄），右侧上方摘要、下方直方图占满高度。
-        # 早先的上下堆叠会把直方图挤到只剩几十像素，这里改用左右布局保证图表可读。
         root = QHBoxLayout(self)
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(12)
@@ -3546,15 +3721,26 @@ class MonteCarloPanel(QWidget):
         form.setLabelAlignment(Qt.AlignRight)
         form.setContentsMargins(8, 8, 8, 8)
         form.setSpacing(6)
-        self.sp_price = self._spin(0, 100, 10, 1, " %")
-        self.sp_hours = self._spin(0, 100, 8, 1, " %")
-        self.sp_invest = self._spin(0, 100, 5, 1, " %")
-        self.sp_opex = self._spin(0, 100, 5, 1, " %")
+        self.sp_price = self._spin(0, 60, 10, 1, " %")
+        self.sp_hours = self._spin(0, 60, 8, 1, " %")
+        self.sp_invest = self._spin(0, 60, 5, 1, " %")
+        self.sp_opex = self._spin(0, 60, 5, 1, " %")
         self.sp_n = self._spin(100, 2000, 500, 0, " 次")
         self.sp_thr = self._spin(0, 60, 6, 1, " %")
         self.cmb_dist = QComboBox()
         for key, label in montecarlo.DISTRIBUTIONS.items():
             self.cmb_dist.addItem(label, key)
+        self.sp_seed = self._spin(0, 999999, montecarlo.DEFAULT_SEED, 0, "")
+        self.sp_seed.setToolTip("固定种子时结果可复现；改种子可观察不同样本")
+        self.sp_corr = self._spin(0.0, 1.0, 0.6, 2, "")
+        self.sp_corr.setToolTip(
+            "辐照与温度负相关强度 0–1：越晒越热，温度损失抵消部分发电增益；"
+            "0=完全独立抽样")
+        self.sp_price.setToolTip("电价波动幅度，0–60%")
+        self.sp_hours.setToolTip("等效小时波动幅度，0–60%")
+        self.sp_invest.setToolTip("总投资波动幅度，0–60%")
+        self.sp_opex.setToolTip("运维成本波动幅度，0–60%")
+        self.sp_n.setToolTip("模拟次数 100–2000；2000 次约 1 秒")
         form.addRow("电价波动", self.sp_price)
         form.addRow("小时波动", self.sp_hours)
         form.addRow("投资波动", self.sp_invest)
@@ -3562,17 +3748,29 @@ class MonteCarloPanel(QWidget):
         form.addRow("模拟次数", self.sp_n)
         form.addRow("不达标阈值", self.sp_thr)
         form.addRow("波动分布", self.cmb_dist)
+        form.addRow("随机种子", self.sp_seed)
+        form.addRow("辐照温升相关", self.sp_corr)
         left.addWidget(form_box)
 
         self.btn_run = QPushButton("重新模拟")
         self.btn_run.setObjectName("btnCalc")
         self.btn_run.clicked.connect(lambda: self.start(auto=False))
         left.addWidget(self.btn_run)
+        self.btn_cancel = QPushButton("取消模拟")
+        self.btn_cancel.setObjectName("btnCopy")
+        self.btn_cancel.setEnabled(False)
+        self.btn_cancel.clicked.connect(self._on_cancel)
+        left.addWidget(self.btn_cancel)
         self.progress = QProgressBar()
         self.progress.setVisible(False)
         self.progress.setRange(0, 100)
         left.addWidget(self.progress)
-        # 导出模拟结果（CSV）+ 保存直方图（PNG），便于汇报留档
+        self.chk_compare = QCheckBox("同时对比：降本 10% / 提电价 5%")
+        self.chk_compare.setChecked(True)
+        self.chk_compare.setToolTip(
+            "勾选后在主结果之外，再分别跑「投资-10%」「电价+5%」两个情景，"
+            "对比 P50 与达标概率的变化")
+        left.addWidget(self.chk_compare)
         self.btn_export = QPushButton("导出结果 CSV")
         self.btn_export.setObjectName("btnCopy")
         self.btn_export.clicked.connect(self._export_csv)
@@ -3588,29 +3786,65 @@ class MonteCarloPanel(QWidget):
         mc_left_scroll = QScrollArea()
         mc_left_scroll.setWidget(left_wrap)
         mc_left_scroll.setWidgetResizable(True)
+        # 不出现横向滚动条（内容约 235px，装得下）
         mc_left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         mc_left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         mc_left_scroll.setFrameShape(QFrame.NoFrame)
-        mc_left_scroll.setFixedWidth(240)
+        # 本页左栏内容约 235px：给到 340 既舒适，又把剩余宽度留给图表
+        mc_left_scroll.setFixedWidth(340)
         root.addWidget(mc_left_scroll)
 
-        # ---- 右栏：摘要 + 直方图 ----
+        # ---- 右栏：图表 → 情景对比 / 归因 / 统计 / 口径（均可折叠） ----
         right = QVBoxLayout()
-        right.setSpacing(8)
+        right.setSpacing(6)
+
+        # 同光储页：手动边距替代 tight_layout，避免警告与布局抖动
+        self.fig = Figure(figsize=(7, 4.4))
+        self.ax_top = self.fig.add_subplot(211)
+        self.ax_bot = self.fig.add_subplot(212)
+        self.fig.subplots_adjust(left=0.10, right=0.98, top=0.94,
+                                 bottom=0.12, hspace=0.42)
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        # 同光储页：垂直 Ignored，避免切页时按图表高度撑大窗口
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        self.canvas.setMinimumHeight(200)
+        right.addWidget(self.canvas, stretch=1)
+
+        self.lbl_compare_mc = QLabel("")
+        self.lbl_compare_mc.setWordWrap(True)
+        self.lbl_compare_mc.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_compare_mc.setStyleSheet(
+            "font-size:12px;padding:6px 8px;border-radius:6px;"
+            "background:rgba(37,99,235,0.08);")
+        self._add_collapsible(right, "mc_compare",
+                              "情景对比：当前方案 / 降本 10% / 提电价 5%",
+                              self.lbl_compare_mc, expanded=True)
+
+        self.lbl_tornado = QLabel("")
+        self.lbl_tornado.setWordWrap(True)
+        self.lbl_tornado.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._add_collapsible(right, "mc_tornado",
+                              "敏感性排序（影响最大的因素）",
+                              self.lbl_tornado, expanded=False)
+
         self.lbl_summary = QLabel("切换到本页将自动按当前参数模拟一次…")
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        right.addWidget(self.lbl_summary)
+        self._add_collapsible(right, "mc_summary",
+                              "分布统计（P10/P50/P90 与概率）",
+                              self.lbl_summary, expanded=False)
 
-        self.fig = Figure(figsize=(7, 3.4), tight_layout=True)
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.fig)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.canvas.setMinimumHeight(220)
-        right.addWidget(self.canvas, stretch=1)
+        self.lbl_method = QLabel(self._method_text())
+        self.lbl_method.setWordWrap(True)
+        self.lbl_method.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_method.setStyleSheet("font-size:11px;color:#94a3b8;")
+        self._add_collapsible(right, "mc_method", "采样口径与可复现性",
+                              self.lbl_method, expanded=False)
+
         root.addLayout(right, 1)
         self._draw_placeholder()
 
+    # ---------------- 小工具 ----------------
     @staticmethod
     def _spin(lo, hi, val, decimals, suffix):
         s = QDoubleSpinBox()
@@ -3621,44 +3855,48 @@ class MonteCarloPanel(QWidget):
         s.setSingleStep(1)
         return s
 
-    def _palette_axes_bg(self):
-        from charts import _palette
-        return _palette(self.dark)
+    def _add_collapsible(self, layout, key, title, body,
+                         expanded: bool = False):
+        return _add_collapsible_group(self, layout, key, title, body, expanded)
 
-    def _draw_placeholder(self):
-        c = self._palette_axes_bg()
-        self.ax.clear()
-        self.ax.set_facecolor(c["bg"])
-        self.fig.set_facecolor(c["bg"])
-        self.ax.set_xticks([])
-        self.ax.set_yticks([])
-        for sp in self.ax.spines.values():
-            sp.set_visible(False)
-        self.ax.text(0.5, 0.5, "等待模拟…", transform=self.ax.transAxes,
-                     ha="center", va="center", color=c["text"], fontsize=13,
-                     alpha=0.85)
-        self.canvas.draw()
+    @staticmethod
+    def _method_text() -> str:
+        """采样口径说明：分布怎么取、是否截断、随机种子是否固定。"""
+        return ("【采样口径】三角分布：以基准值为峰值、±幅度为上下限；"
+                "均匀分布：在上下限间等概率取值。采样值限定在 "
+                "基准×(1±幅度) 区间内，不做额外统计截断（仅对参数做保正下限）。\n"
+                "【可复现】随机种子固定时，同样参数与设置多次运行结果完全一致；"
+                "改种子可换一批样本。想让结果稳定对比，请保持种子不变。\n"
+                "【相关性】辐照与温度设负相关：越晒越热，温度损失会抵消"
+                "一部分发电增益，避免独立抽样过于乐观。")
+
+    @staticmethod
+    def _is_running(thread) -> bool:
+        """安全判断线程是否仍在运行；对象已被删除时返回 False。"""
+        try:
+            return bool(thread is not None and thread.isRunning())
+        except RuntimeError:
+            return False
 
     def _current_sig(self):
-        """当前参数 + 波动设置 + 次数 + 阈值 + 分布的签名，用于判断是否需要自动重跑。"""
         p = self.owner.collect()
         return (tuple(sorted(p.items())),
                 self.sp_price.value(), self.sp_hours.value(),
                 self.sp_invest.value(), self.sp_opex.value(),
                 int(self.sp_n.value()), self.sp_thr.value(),
-                self.cmb_dist.currentData())
+                self.cmb_dist.currentData(), int(self.sp_seed.value()),
+                float(self.sp_corr.value()))
 
     def can_auto_run(self) -> bool:
-        """切到本页时判断是否值得自动跑一次（参数已变或从未跑过）。"""
-        if self._worker is not None and self._worker.isRunning():
+        if self._is_running(self._worker):
             return False
         return (not self._auto_ran) or (self._current_sig() != self._auto_sig)
 
+    # ---------------- 运行 ----------------
     def start(self, auto: bool = False):
-        """启动模拟。auto=True 表示由切页触发，自动读取最新主界面参数。"""
-        if self._worker is not None and self._worker.isRunning():
+        """启动模拟（当前方案 + 可选两个对比情景，串行执行）。"""
+        if self._is_running(self._worker):
             return
-        # 每次运行都取最新的主界面参数（只读），保证与左侧面板同步
         try:
             self._params = self.owner.collect()
         except Exception:
@@ -3666,28 +3904,137 @@ class MonteCarloPanel(QWidget):
         n = int(self.sp_n.value())
         thr = float(self.sp_thr.value())
         dist = self.cmb_dist.currentData() or "triangular"
+        seed = int(self.sp_seed.value())
         self._auto_sig = self._current_sig()
         self._auto_ran = True
         self.btn_run.setEnabled(False)
+        self.btn_cancel.setEnabled(True)
         self.progress.setVisible(True)
         self.progress.setValue(0)
         self.lbl_summary.setText("正在模拟，请稍候…")
+        self.lbl_tornado.setText("")
+        self.lbl_compare_mc.setText("")
 
+        # 每个情景在构建时就把自己的随机种子定下来（基准 seed + 序号），
+        # 避免运行期用索引推导导致两个情景撞同一 seed。
+        def _seed_for(no):
+            return None if seed is None else seed + no
+
+        scenarios = [("当前方案", dict(self._params), {}, _seed_for(0))]
+        self._compare_mode = bool(self.chk_compare.isChecked())
+        if self._compare_mode:
+            base = dict(self._params)
+            inv = float(base.get("investment", 0.0) or 0.0)
+            pr = float(base.get("price", 0.0) or 0.0)
+            scenarios.append(("降本 10%", dict(base),
+                              {"investment": inv * 0.9}, _seed_for(1)))
+            scenarios.append(("提电价 5%", dict(base),
+                              {"price": pr * 1.05}, _seed_for(2)))
+
+        self._scenarios = scenarios
+        self._scen_idx = 0
+        self._scen_results = {}
+        self._finished = False
+        self._scen_n = n
+        self._scen_thr = thr
+        self._scen_dist = dist
+        self._scen_seed = seed
+        self._scen_corr = float(self.sp_corr.value())
+        self._run_next_scenario()
+
+    def _run_next_scenario(self):
+        if self._scen_idx >= len(self._scenarios):
+            self._finish_all_scenarios()
+            return
+        label, params, overrides, seed_i = self._scenarios[self._scen_idx]
+        self.lbl_summary.setText(
+            f"正在模拟（{self._scen_idx + 1}/{len(self._scenarios)}）："
+            f"{label}，请稍候…")
         self._worker = MonteCarloWorker(
-            self._params,
+            params,
             float(self.sp_price.value()), float(self.sp_hours.value()),
             float(self.sp_invest.value()), float(self.sp_opex.value()),
-            n, thr, dist)
+            self._scen_n, self._scen_thr, self._scen_dist, seed=seed_i,
+            scenario_overrides=overrides,
+            corr_irradiance_temp=getattr(self, "_scen_corr", 0.0))
         self._worker.progress.connect(self._on_progress)
-        self._worker.finished_ok.connect(self._on_done)
+        self._worker.finished_ok.connect(self._on_scenario_done)
         self._worker.failed.connect(self._on_failed)
+        # 保留线程引用，避免旧线程未退出就被 GC
+        if not hasattr(self, "_threads"):
+            self._threads = []
+        self._threads.append(self._worker)
         self._worker.start()
 
+    def _on_scenario_done(self, res: dict):
+        if self._scen_idx >= len(self._scenarios):
+            self._finish_all_scenarios()
+            return
+        label = self._scenarios[self._scen_idx][0]
+        self._scen_results[label] = res
+        self._scen_idx += 1
+        self._run_next_scenario()
+
+    def _finish_all_scenarios(self):
+        # 幂等：取消与迟到回调都可能走到这里，只渲染一次
+        if getattr(self, "_finished", False):
+            return
+        self._finished = True
+        base_label = self._scenarios[0][0]
+        base = self._scen_results.get(base_label) or {}
+        self._last_result = base
+        self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
+        self.progress.setVisible(False)
+        if base:
+            self._present_result(base)
+        self._render_scenario_compare()
+        # 释放早已结束的旧线程（保留当前 _worker，避免它被删）
+        old = [th for th in getattr(self, "_threads", [])
+               if th is not self._worker and not self._is_running(th)]
+        for th in old:
+            try:
+                th.deleteLater()
+            except Exception:
+                pass
+        self._threads = [th for th in getattr(self, "_threads", [])
+                         if th is self._worker or self._is_running(th)]
+
+    def _render_scenario_compare(self):
+        if not getattr(self, "_compare_mode", False):
+            self.lbl_compare_mc.setText("")
+            return
+        if len(self._scen_results) < 2:
+            self.lbl_compare_mc.setText("")
+            return
+        base = self._scen_results.get("当前方案")
+        parts = []
+        for label, _p, _o, _s in self._scenarios:
+            r = self._scen_results.get(label)
+            if not r or r.get("p50") is None:
+                continue
+            if label == "当前方案" or not base or base.get("p50") is None:
+                parts.append(f"{label}：P50 {r['p50']:.1f}% · "
+                             f"达标 {r['prob_reach'] * 100:.0f}% · "
+                             f"P10 {r['p10']:.1f}%")
+            else:
+                d50 = r["p50"] - base["p50"]
+                dr = (r["prob_reach"] - base["prob_reach"]) * 100
+                parts.append(f"{label}：P50 {r['p50']:.1f}%（{d50:+.1f}pt）· "
+                             f"达标 {r['prob_reach'] * 100:.0f}%（{dr:+.0f}pt）")
+        self.lbl_compare_mc.setText("【情景对比】" + "\n".join(parts))
+
+    def _on_cancel(self):
+        if self._is_running(self._worker):
+            self._worker.cancel()
+            self._scen_idx = len(getattr(self, "_scenarios", []))
+            self.btn_cancel.setEnabled(False)
+            self.lbl_summary.setText("正在取消…")
+
     def refresh_theme(self):
-        """主题切换时刷新图表配色并重绘（若已有结果）。"""
         self.dark = bool(getattr(self.owner, "dark_mode", False))
         if self._last_result is not None and self._last_result.get("n_valid"):
-            self._draw_histogram(self._last_result)
+            self._draw_result_charts(self._last_result)
         else:
             self._draw_placeholder()
 
@@ -3697,73 +4044,141 @@ class MonteCarloPanel(QWidget):
 
     def _on_failed(self, msg):
         self.btn_run.setEnabled(True)
+        self.btn_cancel.setEnabled(False)
         self.progress.setVisible(False)
         self.lbl_summary.setText(f"模拟失败：{msg}")
+        try:
+            applog.get_logger().error("风险模拟失败：%s", msg)
+        except Exception:
+            pass
 
-    def _on_done(self, res: dict):
-        self._last_result = res
-        self.btn_run.setEnabled(True)
-        self.progress.setVisible(False)
-
+    def _present_result(self, res: dict):
         def pct(v):
             return "—" if v is None else f"{v:.2f}%"
 
         n_valid = res["n_valid"]
         n_skip = res["n_skipped"]
         thr = res["threshold"]
+        seed = res.get("seed")
+        seed_txt = (f"随机种子 {seed}（可复现）" if seed is not None
+                    else "随机种子 未固定（不可复现）")
+        if res.get("cancelled"):
+            seed_txt = (f"⚠ 已取消（完成 {res.get('n_done', 0)}/"
+                        f"{res['n_requested']} 次）· " + seed_txt)
         if n_valid == 0:
-            self.lbl_summary.setText(
-                f"全部 {res['n_requested']} 个样本都无法算出 IRR（可能收益为负或参数极端），"
-                "请缩小波动幅度后重试。")
+            if res.get("cancelled"):
+                self.lbl_summary.setText(
+                    f"已取消：完成 {res.get('n_done', 0)}/{res['n_requested']} 次，"
+                    "无可用结果。可点「重新模拟」再跑一次。")
+            else:
+                self.lbl_summary.setText(
+                    f"全部 {res['n_requested']} 个样本都无法算出 IRR"
+                    "（可能收益为负或参数极端），请缩小波动幅度后重试。")
+            self.lbl_tornado.setText("")
             self._draw_placeholder()
             return
-
-        summary = (
-            f"有效样本 {n_valid} 个"
-            + (f"（跳过 {n_skip} 个无解/异常样本）" if n_skip else "")
-            + "\n"
-            f"P10 {pct(res['p10'])}　P50 {pct(res['p50'])}　P90 {pct(res['p90'])}　"
-            f"均值 {pct(res['mean'])}\n"
-            f"达标概率（IRR ≥ {thr:.1f}%）{res['prob_reach']*100:.1f}%　·　"
-            f"亏损概率（IRR < 0）{res['prob_loss']*100:.1f}%　·　"
-            f"不达标概率（IRR < {thr:.1f}%）{res['prob_fail']*100:.1f}%")
+        summary = (f"有效样本 {n_valid} 个"
+                   + (f"（跳过 {n_skip} 个无解/异常样本）" if n_skip else "")
+                   + f"　·　{seed_txt}\n"
+                   f"P10 {pct(res['p10'])}　P50 {pct(res['p50'])}　"
+                   f"P90 {pct(res['p90'])}　均值 {pct(res['mean'])}\n"
+                   f"达标概率（IRR ≥ {thr:.1f}%）{res['prob_reach'] * 100:.1f}%"
+                   f"　·　亏损概率（IRR < 0）{res['prob_loss'] * 100:.1f}%"
+                   f"　·　不达标概率（IRR < {thr:.1f}%）"
+                   f"{res['prob_fail'] * 100:.1f}%")
         self.lbl_summary.setText(summary)
+        self._render_tornado_text(res)
+        self._draw_result_charts(res)
 
-        self._draw_histogram(res)
+    def _render_tornado_text(self, res: dict):
+        sens = res.get("sensitivity") or {}
+        rows = sens.get("rows") or []
+        base = sens.get("base_irr")
+        if not rows:
+            self.lbl_tornado.setText("")
+            return
+        parts = [f"{i}. {r['label']} {r['low']:.1f}%～{r['high']:.1f}%"
+                 f"（摆动 {r['swing']:.2f}pt）"
+                 for i, r in enumerate(rows, 1)]
+        head = (f"敏感性排序（基准 IRR {base:.2f}%）：影响最大 → 最小"
+                if base is not None else "敏感性排序：")
+        self.lbl_tornado.setText(head + "\n" + "　".join(parts))
 
-    def _draw_histogram(self, res: dict):
+    def _style_ax(self, ax, c):
+        for sp in ax.spines.values():
+            sp.set_color(c["spine"])
+        ax.tick_params(colors=c["text"], labelsize=9)
+        ax.xaxis.label.set_color(c["label"])
+        ax.yaxis.label.set_color(c["label"])
+        ax.title.set_color(c["title"])
+        ax.set_axisbelow(True)
+
+    def _draw_result_charts(self, res: dict):
+        """一次画好上下两图：上=龙卷风（敏感度排序），下=IRR 分布直方图。"""
         from charts import _palette
         c = _palette(self.dark)
-        vals = res["irr_pcts"]
-        self.ax.clear()
-        self.ax.set_facecolor(c["bg"])
         self.fig.set_facecolor(c["bg"])
-        self.ax.hist(vals, bins=min(40, max(10, res["n_valid"] // 10)),
-                     color=c["bar"], edgecolor=c["bg"], alpha=0.9)
-        # P10 / P50 / P90 参考线
+
+        a = self.ax_top
+        a.clear(); a.set_facecolor(c["bg"])
+        sens = res.get("sensitivity") or {}
+        rows = sens.get("rows") or []
+        base = sens.get("base_irr")
+        if rows:
+            rows_plot = list(reversed(rows))
+            labels = [r["label"] for r in rows_plot]
+            ypos = list(range(len(rows_plot)))
+            max_swing = max((r["swing"] for r in rows_plot), default=0.0) or 1.0
+            for y, r in zip(ypos, rows_plot):
+                ratio = (r["swing"] / max_swing) if max_swing else 0.0
+                color = ("#1d4ed8" if ratio >= 0.66
+                         else ("#3b82f6" if ratio >= 0.33 else "#93c5fd"))
+                a.plot([r["low"], r["high"]], [y, y], color=color,
+                       linewidth=5 + 6 * ratio, solid_capstyle="round",
+                       alpha=0.9)
+                a.text(r["low"], y - 0.26, f"{r['low']:.1f}", ha="center",
+                       va="top", fontsize=7, color=c["text"])
+                a.text(r["high"], y - 0.26, f"{r['high']:.1f}", ha="center",
+                       va="top", fontsize=7, color=c["text"])
+                a.text(max(r["low"], r["high"]), y, f"  {r['swing']:.2f}pt",
+                       ha="left", va="center", fontsize=7, color=c["text"])
+            a.set_yticks(ypos)
+            a.set_yticklabels(labels)
+            if base is not None:
+                a.axvline(base, color="#ef4444", linestyle="--",
+                          linewidth=1.2, label=f"基准 {base:.1f}%")
+                leg = a.legend(loc="lower right", fontsize=8, framealpha=0.8)
+                if leg is not None:
+                    leg.get_frame().set_facecolor(c["bg"])
+                    leg.get_frame().set_edgecolor(c["spine"])
+                    for t in leg.get_texts():
+                        t.set_color(c["text"])
+            a.set_xlabel("IRR (%)")
+            a.set_title("敏感性排序（单因素 ±幅度 → IRR 区间）", fontsize=10)
+            a.grid(axis="x", color=c["grid"], linewidth=0.8)
+            self._style_ax(a, c)
+
+        b = self.ax_bot
+        b.clear(); b.set_facecolor(c["bg"])
+        vals = res["irr_pcts"]
+        b.hist(vals, bins=min(40, max(10, res["n_valid"] // 10)),
+               color=c["bar"], edgecolor=c["bg"], alpha=0.9)
         for key, color, label in (
                 ("p10", "#f59e0b", f"P10 {res['p10']:.1f}%"),
                 ("p50", c["line"], f"P50 {res['p50']:.1f}%"),
                 ("p90", "#10b981", f"P90 {res['p90']:.1f}%")):
             v = res.get(key)
             if v is not None:
-                self.ax.axvline(v, color=color, linestyle="--", linewidth=1.4,
-                                label=label)
-        # 阈值线（不达标 IRR）
-        self.ax.axvline(res["threshold"], color="#ef4444", linestyle=":", linewidth=1.2,
-                        label=f"阈值 {res['threshold']:.1f}%")
-        self.ax.set_xlabel("IRR (%)")
-        self.ax.set_ylabel("频数")
-        self.ax.set_title("IRR 分布直方图")
-        self.ax.grid(axis="y", color=c["grid"], linewidth=0.8)
-        self.ax.set_axisbelow(True)
-        for sp in self.ax.spines.values():
-            sp.set_color(c["spine"])
-        self.ax.tick_params(colors=c["text"], labelsize=9)
-        self.ax.xaxis.label.set_color(c["label"])
-        self.ax.yaxis.label.set_color(c["label"])
-        self.ax.title.set_color(c["title"])
-        leg = self.ax.legend(loc="upper right", fontsize=8, framealpha=0.8)
+                b.axvline(v, color=color, linestyle="--", linewidth=1.4,
+                          label=label)
+        b.axvline(res["threshold"], color="#ef4444", linestyle=":",
+                  linewidth=1.2, label=f"阈值 {res['threshold']:.1f}%")
+        b.set_xlabel("IRR (%)")
+        b.set_ylabel("频数")
+        b.set_title("IRR 分布直方图", fontsize=10)
+        b.grid(axis="y", color=c["grid"], linewidth=0.8)
+        self._style_ax(b, c)
+        leg = b.legend(loc="upper right", fontsize=7, framealpha=0.8, ncol=2)
         if leg is not None:
             leg.get_frame().set_facecolor(c["bg"])
             leg.get_frame().set_edgecolor(c["spine"])
@@ -3771,8 +4186,23 @@ class MonteCarloPanel(QWidget):
                 t.set_color(c["text"])
         self.canvas.draw()
 
+    def _draw_placeholder(self):
+        from charts import _palette
+        c = _palette(self.dark)
+        self.fig.set_facecolor(c["bg"])
+        for ax in (self.ax_top, self.ax_bot):
+            ax.clear()
+            ax.set_facecolor(c["bg"])
+            ax.set_xticks([]); ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        self.ax_top.text(0.5, 0.5, "等待模拟…", transform=self.ax_top.transAxes,
+                         ha="center", va="center", color=c["text"],
+                         fontsize=13, alpha=0.85)
+        self.canvas.draw()
+
     def _export_csv(self):
-        """把本次模拟的统计与逐样本 IRR 导出为 CSV（便于 Excel 留档）。"""
+        """导出统计、敏感性排序与逐样本 IRR。"""
         if not self._last_result or not self._last_result.get("n_valid"):
             QMessageBox.information(self, "暂无结果", "请先完成一次模拟再导出。")
             return
@@ -3789,14 +4219,28 @@ class MonteCarloPanel(QWidget):
                 w.writerow(["指标", "值"])
                 w.writerow(["有效样本", res["n_valid"]])
                 w.writerow(["跳过样本", res["n_skipped"]])
-                w.writerow(["P10 IRR(%)", "" if res["p10"] is None else round(res["p10"], 2)])
-                w.writerow(["P50 IRR(%)", "" if res["p50"] is None else round(res["p50"], 2)])
-                w.writerow(["P90 IRR(%)", "" if res["p90"] is None else round(res["p90"], 2)])
-                w.writerow(["均值 IRR(%)", "" if res["mean"] is None else round(res["mean"], 2)])
+                for key, lab in (("p10", "P10 IRR(%)"), ("p50", "P50 IRR(%)"),
+                                 ("p90", "P90 IRR(%)"), ("mean", "均值 IRR(%)")):
+                    w.writerow([lab, "" if res[key] is None
+                                else round(res[key], 2)])
                 w.writerow(["不达标阈值(%)", res["threshold"]])
                 w.writerow(["达标概率(%)", round(res["prob_reach"] * 100, 2)])
                 w.writerow(["亏损概率(%)", round(res["prob_loss"] * 100, 2)])
                 w.writerow(["不达标概率(%)", round(res["prob_fail"] * 100, 2)])
+                w.writerow(["随机种子",
+                            "" if res.get("seed") is None else res["seed"]])
+                w.writerow(["分布", res.get("dist", "")])
+                if res.get("cancelled"):
+                    w.writerow(["是否取消", "是"])
+                sens = res.get("sensitivity") or {}
+                rows = sens.get("rows") or []
+                if rows:
+                    w.writerow([])
+                    w.writerow(["敏感性排序", "因素", "IRR低(%)",
+                                "IRR高(%)", "摆动(pt)"])
+                    for i, r in enumerate(rows, 1):
+                        w.writerow([i, r["label"], round(r["low"], 2),
+                                    round(r["high"], 2), round(r["swing"], 2)])
                 w.writerow([])
                 w.writerow(["样本序号", "IRR(%)"])
                 for i, v in enumerate(res["irr_pcts"], start=1):
@@ -3806,7 +4250,6 @@ class MonteCarloPanel(QWidget):
             QMessageBox.warning(self, "导出失败", str(e))
 
     def _save_png(self):
-        """把当前直方图保存为 PNG。"""
         if self._last_result is None:
             QMessageBox.information(self, "暂无结果", "请先完成一次模拟再保存图片。")
             return
@@ -3821,12 +4264,13 @@ class MonteCarloPanel(QWidget):
         except Exception as e:
             QMessageBox.warning(self, "保存失败", str(e))
 
-
 class LoadStoragePanel(QWidget):
     """「光储模拟」页：负荷曲线 + 光伏 + 储能的逐小时能量流与年收益测算。
 
-    只读测算：不修改主界面参数、不写数据库。左侧参数（可折叠式紧凑列），
-    右侧上方结果摘要、下方 24h 曲线图。首次进入本页自动按当前参数算一次。
+    默认只读测算：不改主界面参数、不写数据库。唯一例外是用户主动点
+    「应用收益」并确认后，把光储综合年收益折算为等效综合电价写回上网电价
+    （仍不写历史库）。有联网逐时气象时走 12 个月典型日的季节口径，
+    否则退回「典型日 × 365」。
     """
 
     def __init__(self, owner: "MainWindow", parent=None):
@@ -3835,6 +4279,11 @@ class LoadStoragePanel(QWidget):
         self.dark = bool(getattr(owner, "dark_mode", False))
         self._auto_ran = False
         self._day_result = None
+        self._hourly_weather = None
+        self._weather_months: list = []
+        self._months_result = None
+        self._waterfall = None
+        self._strategies = None
 
         from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
         from matplotlib.figure import Figure
@@ -3843,9 +4292,9 @@ class LoadStoragePanel(QWidget):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(12)
 
-        # ---------- 左栏：参数 ----------
+        # ---------- 左栏：参数（高级项折叠，保证常用项一屏可见） ----------
         left = QVBoxLayout()
-        left.setSpacing(8)
+        left.setSpacing(6)
 
         # 负荷
         load_box = QGroupBox("负荷")
@@ -3856,19 +4305,22 @@ class LoadStoragePanel(QWidget):
         self.cmb_profile.addItems(list(load_storage.LOAD_PROFILES.keys()))
         self.sp_daily = self._spin(1, 1e6, 240, 0, " kWh/日")
         self.sp_daily.setToolTip("日用电量（典型日平均）；用于把负荷形状归一化")
-        lf.addRow("负荷预设", self.cmb_profile)
+        self.sp_scale = self._spin(0.1, 5.0, 1.00, 2, " ×")
+        self.sp_scale.setToolTip(
+            "整体缩放负荷形状（1.0 = 原始模板；1.1 = 全天同比放大 10%）")
+        lf.addRow("负荷模板", self.cmb_profile)
         lf.addRow("日用电量", self.sp_daily)
-        # 简易编辑：负荷峰值时段（逗号分隔的 0~23 小时），可留空
+        lf.addRow("整体缩放", self.sp_scale)
         self.edit_load = QLineEdit()
-        self.edit_load.setPlaceholderText("自定义24h负荷(逗号分隔,可留空)")
-        lf.addRow("自定义负荷", self.edit_load)
+        self.edit_load.setPlaceholderText("如 18=1.5,19=1.3（仅改这两小时）")
+        self.edit_load.setToolTip(
+            "少量编辑：格式「小时=系数」，多个用逗号分隔；留空表示不改。"
+            "若要整体 24 点覆盖，请填 24 个逗号分隔的数字。")
+        lf.addRow("小时微调", self.edit_load)
         left.addWidget(load_box)
 
-        # 分时电价
-        tou_box = QGroupBox("分时电价")
-        tf = QFormLayout(tou_box)
-        tf.setContentsMargins(8, 8, 8, 8)
-        tf.setSpacing(5)
+        # 分时电价（高级参数，默认收起）
+        tou_box, tf, _ = self._foldable_group(left, "分时电价")
         self.sp_peak = self._spin(0, 10, 1.20, 3, " 元")
         self.sp_flat = self._spin(0, 10, 0.70, 3, " 元")
         self.sp_valley = self._spin(0, 10, 0.35, 3, " 元")
@@ -3881,7 +4333,6 @@ class LoadStoragePanel(QWidget):
         tf.addRow("上网电价", self.sp_feedin)
         tf.addRow("峰时段", self.edit_peak_h)
         tf.addRow("谷时段", self.edit_valley_h)
-        left.addWidget(tou_box)
 
         # 储能
         batt_box = QGroupBox("储能")
@@ -3890,12 +4341,18 @@ class LoadStoragePanel(QWidget):
         bf.setSpacing(5)
         self.chk_batt = QCheckBox("启用储能")
         self.chk_batt.setChecked(True)
-        self.sp_batt_cap = self._spin(0, 1e6, 100, 0, " kWh")
-        self.sp_batt_pw = self._spin(0, 1e6, 50, 0, " kW")
+        self.sp_batt_cap = self._spin(0, 100000, 100, 0, " kWh")
+        self.sp_batt_pw = self._spin(0, 50000, 50, 0, " kW")
         self.sp_eff_c = self._spin(0.5, 1.0, 0.95, 2, "")
         self.sp_eff_d = self._spin(0.5, 1.0, 0.95, 2, "")
         self.sp_soc_min = self._spin(0, 1, 0.10, 2, "")
         self.sp_soc_max = self._spin(0, 1, 0.90, 2, "")
+        self.sp_batt_cap.setToolTip("储能容量，建议 0–100000 kWh（0 表示不配储能）")
+        self.sp_batt_pw.setToolTip("储能功率，建议 0–50000 kW；通常为 0.5–1C 容量")
+        self.sp_eff_c.setToolTip("充电效率 0.50–1.00（不含 %，0.95 即 95%）")
+        self.sp_eff_d.setToolTip("放电效率 0.50–1.00（不含 %，0.95 即 95%）")
+        self.sp_soc_min.setToolTip("SOC 下限 0–1；须小于 SOC 上限（常用 0.10）")
+        self.sp_soc_max.setToolTip("SOC 上限 0–1；须大于 SOC 下限（常用 0.90）")
         bf.addRow("", self.chk_batt)
         bf.addRow("容量", self.sp_batt_cap)
         bf.addRow("功率", self.sp_batt_pw)
@@ -3903,57 +4360,220 @@ class LoadStoragePanel(QWidget):
         bf.addRow("放电效率", self.sp_eff_d)
         bf.addRow("SOC 下限", self.sp_soc_min)
         bf.addRow("SOC 上限", self.sp_soc_max)
+        self.lbl_batt_err = QLabel("")
+        self.lbl_batt_err.setWordWrap(True)
+        self.lbl_batt_err.setStyleSheet("color:#ef4444;font-size:11px;")
+        self.lbl_batt_err.setVisible(False)
+        bf.addRow("", self.lbl_batt_err)
+        self.sp_batt_cost = self._spin(0, 10000,
+                                       load_storage.DEFAULT_BATT_COST_PER_KWH,
+                                       0, " 元/kWh")
+        self.sp_batt_cycles = self._spin(100, 20000,
+                                         load_storage.DEFAULT_BATT_CYCLES,
+                                         0, " 次")
+        bf.addRow("电池单价", self.sp_batt_cost)
+        bf.addRow("循环寿命", self.sp_batt_cycles)
         left.addWidget(batt_box)
 
+        # 系统与逆变器（高级参数，默认收起）
+        sys_box, sf, _ = self._foldable_group(left, "系统与逆变器")
+        self.sp_inv_kw = self._spin(0, 50000, 45, 0, " kW")
+        self.sp_inv_kw.setToolTip(
+            "逆变器额定交流功率；留 0 表示不做限发削峰。"
+            "容配比 = 组件容量 ÷ 逆变器功率，常见 1.1–1.4")
+        self.lbl_dcac = QLabel("—")
+        self.lbl_dcac.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_dcac.setToolTip(
+            "容配比 = 组件铭牌容量 ÷ 逆变器额定功率；常见 1.1–1.4。\n"
+            "注意：这是按铭牌算的比值；实际出力受辐照与温度折损影响，\n"
+            "所以容配比 >1 也不一定真的发生削峰（限发看损失拆解里的数值）。")
+        self.sp_noct = self._spin(30, 60, solar_model.DEFAULT_NOCT_C, 0, " ℃")
+        self.sp_noct.setToolTip("组件标称工作温度 NOCT，常见 42–48℃")
+        self.sp_temp_coeff = self._spin(-1.0, 0.0,
+                                        solar_model.DEFAULT_TEMP_COEFF_PCT,
+                                        2, " %/℃")
+        self.sp_temp_coeff.setToolTip("组件功率温度系数，单晶常见 -0.30 ~ -0.45 %/℃")
+        self.sp_soiling = self._spin(0, 10, 2.0, 1, " %")
+        self.sp_soiling.setToolTip("灰尘/污染遮挡损失比例，常见 1–5%")
+        self.sp_month = self._spin(1, 12, 1, 0, " 月")
+        self.sp_month.setToolTip(
+            "在下图查看该月典型日的 24h 曲线（需先获取联网气象数据）")
+        self.sp_month.valueChanged.connect(lambda *_: self._redraw_chart_view())
+        sf.addRow("逆变器功率", self.sp_inv_kw)
+        sf.addRow("容配比", self.lbl_dcac)
+        sf.addRow("组件 NOCT", self.sp_noct)
+        sf.addRow("温度系数", self.sp_temp_coeff)
+        sf.addRow("灰尘损失", self.sp_soiling)
+        sf.addRow("查看月份", self.sp_month)
+
+        # 按钮：两行两列（竖排会白占约 70px 纵向空间）
         self.btn_run = QPushButton("重新测算")
         self.btn_run.setObjectName("btnCalc")
         self.btn_run.clicked.connect(self.run)
-        left.addWidget(self.btn_run)
-        # 预留「应用收益」按钮（默认禁用，不覆盖主界面参数）
-        self.btn_apply = QPushButton("应用收益到主界面（预留）")
-        self.btn_apply.setEnabled(False)
-        self.btn_apply.setToolTip("预留功能：暂不启用，不影响主界面参数")
-        left.addWidget(self.btn_apply)
-        # 导出 24h 能量流明细（CSV）+ 保存曲线图（PNG）
+        self.btn_apply = QPushButton("应用收益")
+        self.btn_apply.setToolTip(
+            "把光储综合年收益折算为等效综合电价，写回主界面上网电价（会先确认）")
+        self.btn_apply.clicked.connect(self._apply_income)
         self.btn_export = QPushButton("导出明细 CSV")
         self.btn_export.setObjectName("btnCopy")
         self.btn_export.clicked.connect(self._export_csv)
-        left.addWidget(self.btn_export)
         self.btn_save_png = QPushButton("保存曲线 PNG")
         self.btn_save_png.setObjectName("btnCopy")
         self.btn_save_png.clicked.connect(self._save_png)
-        left.addWidget(self.btn_save_png)
+        row1 = QHBoxLayout()
+        row1.setSpacing(6)
+        row1.addWidget(self.btn_run)
+        row1.addWidget(self.btn_apply)
+        row2 = QHBoxLayout()
+        row2.setSpacing(6)
+        row2.addWidget(self.btn_export)
+        row2.addWidget(self.btn_save_png)
+        left.addLayout(row1)
+        left.addLayout(row2)
         left.addStretch(1)
 
         left_wrap = QWidget()
         left_wrap.setLayout(left)
-        # 左栏参数较多，包进可滚动区域：小屏时出现滚动条，而不是把窗口整体撑高
         left_scroll = QScrollArea()
         left_scroll.setWidget(left_wrap)
         left_scroll.setWidgetResizable(True)
+        # 不出现横向滚动条（内容约 240px，装得下）
         left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         left_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         left_scroll.setFrameShape(QFrame.NoFrame)
-        left_scroll.setFixedWidth(268)
+        # 本页左栏内容约 240px：给到 340 既舒适，又把剩余宽度留给图表
+        left_scroll.setFixedWidth(340)
         left_scroll.setMinimumHeight(0)
         root.addWidget(left_scroll)
 
-        # ---------- 右栏：摘要 + 曲线 ----------
+        # ---------- 右栏：图表 → 结论文字（均可折叠） ----------
         right = QVBoxLayout()
-        right.setSpacing(8)
+        right.setSpacing(6)
+
+        sel_row = QHBoxLayout()
+        sel_row.addWidget(QLabel("图表"))
+        self.cmb_chart = QComboBox()
+        self.cmb_chart.addItem("24h 曲线 / 季节曲线", "curves")
+        self.cmb_chart.addItem("系统损失拆解（瀑布）", "loss")
+        self.cmb_chart.currentIndexChanged.connect(
+            lambda *_: self._redraw_chart_view())
+        sel_row.addWidget(self.cmb_chart, 1)
+        right.addLayout(sel_row)
+
+        # 不用 tight_layout：小尺寸下它会失败并打印警告；
+        # 手动边距即可，布局需求也更稳定（不会撑高窗口）。
+        self.fig = Figure(figsize=(7, 4.2))
+        self.ax = self.fig.add_subplot(211)
+        self.ax_b = self.fig.add_subplot(212)
+        self.fig.subplots_adjust(left=0.09, right=0.98, top=0.94,
+                                 bottom=0.12, hspace=0.42)
+        self.ax_b2 = self.ax_b.twinx()
+        self.canvas = FigureCanvasQTAgg(self.fig)
+        # 垂直方向 Ignored：图表只负责"可拉伸"，不把自身 sizeHint 传给布局。
+        # 否则切到本页时 QTabWidget 会按图表高度撑大整个窗口（787 -> 842）。
+        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Ignored)
+        # 160 是双图（功率+储能）仍可读的下限，只作为兜底而非撑高依据
+        self.canvas.setMinimumHeight(160)
+        right.addWidget(self.canvas, stretch=1)
+
+        self.lbl_compare = QLabel("")
+        self.lbl_compare.setWordWrap(True)
+        self.lbl_compare.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_compare.setStyleSheet(
+            "font-size:12px;padding:6px 8px;border-radius:6px;"
+            "background:rgba(37,99,235,0.08);")
+        # 默认收起：展开时图表会被压缩（160 -> ~120px），
+        # 需要看结论时点标题即可；这样默认视图以图表为主。
+        self._add_collapsible(right, "compare", "核心结论：纯光伏 vs 加储能",
+                              self.lbl_compare, expanded=False)
+
+        self.tbl_strategies = QTableWidget()
+        self.tbl_strategies.setObjectName("strategyTable")
+        self.tbl_strategies.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tbl_strategies.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tbl_strategies.setAlternatingRowColors(True)
+        self.tbl_strategies.verticalHeader().setVisible(False)
+        self.tbl_strategies.horizontalHeader().setStretchLastSection(True)
+        self.tbl_strategies.setMinimumHeight(72)
+        self.tbl_strategies.setMaximumHeight(150)
+        self._add_collapsible(right, "strategies",
+                              "三策略对比（纯光伏 / 谷充峰放 / 余电优先）",
+                              self.tbl_strategies, expanded=False)
+
         self.lbl_summary = QLabel("切换到本页将自动按当前光伏参数测算一次…")
         self.lbl_summary.setWordWrap(True)
         self.lbl_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        right.addWidget(self.lbl_summary)
+        self._add_collapsible(right, "summary", "年化能量流与收益明细",
+                              self.lbl_summary, expanded=False)
 
-        self.fig = Figure(figsize=(7, 3.8), tight_layout=True)
-        self.ax = self.fig.add_subplot(111)
-        self.canvas = FigureCanvasQTAgg(self.fig)
-        self.canvas.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.canvas.setMinimumHeight(240)
-        right.addWidget(self.canvas, stretch=1)
+        self.lbl_batt_eco = QLabel("")
+        self.lbl_batt_eco.setWordWrap(True)
+        self.lbl_batt_eco.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._add_collapsible(right, "batt_eco", "储能经济性（回本与衰减）",
+                              self.lbl_batt_eco, expanded=False)
+
+        self.lbl_method = QLabel(self._method_text())
+        self.lbl_method.setWordWrap(True)
+        self.lbl_method.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.lbl_method.setStyleSheet("font-size:11px;color:#94a3b8;")
+        self._add_collapsible(right, "method", "计算口径与储能策略",
+                              self.lbl_method, expanded=False)
+
         root.addLayout(right, 1)
         self._draw_placeholder()
+
+        # 容配比随参数实时刷新（不依赖点「重新测算」）
+        self.sp_inv_kw.valueChanged.connect(lambda *_: self._refresh_dcac())
+        try:
+            self.owner.capacity.valueChanged.connect(
+                lambda *_: self._refresh_dcac())
+        except Exception:
+            pass
+        self._refresh_dcac()
+
+    # ---------------- 小工具 ----------------
+    def _foldable_group(self, parent_layout, title: str,
+                        default_open: bool = False):
+        """加入一个可折叠参数分组，返回 (box, form, sync)。
+
+        QGroupBox 的 checkable 只禁用子控件、不收起高度，
+        所以用「标题按钮 + 独立内容容器」实现真正的折叠。
+        """
+        box = QGroupBox(title)
+        outer = QVBoxLayout(box)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(4)
+        btn = QToolButton()
+        btn.setCheckable(True)
+        btn.setChecked(default_open)
+        btn.setAutoRaise(True)
+        btn.setCursor(Qt.PointingHandCursor)
+        btn.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        btn.setStyleSheet(
+            "QToolButton{border:none;color:#94a3b8;font-size:11px;padding:1px;}")
+        outer.addWidget(btn)
+        body = QWidget()
+        form = QFormLayout(body)
+        form.setContentsMargins(0, 2, 0, 0)
+        form.setSpacing(5)
+        outer.addWidget(body)
+
+        def _sync(*_a):
+            on = btn.isChecked()
+            body.setVisible(on)
+            arrow = "▾ " if on else "▸ "
+            act = "收起" if on else "展开"
+            btn.setText(f"{arrow}{act}{title}")
+
+        btn.clicked.connect(_sync)
+        parent_layout.addWidget(box)
+        _sync()
+        return box, form, _sync
+
+    def _add_collapsible(self, layout, key: str, title: str, body,
+                         expanded: bool = False) -> QToolButton:
+        """面板内部调用：委托模块级 _add_collapsible_group 实现。"""
+        return _add_collapsible_group(self, layout, key, title, body, expanded)
 
     @staticmethod
     def _spin(lo, hi, val, decimals, suffix):
@@ -3965,31 +4585,70 @@ class LoadStoragePanel(QWidget):
         s.setSingleStep(0.01 if decimals >= 2 else 1)
         return s
 
-    def _parse_hours(self, text: str, default: list[int]) -> list[int]:
+    @staticmethod
+    def _method_text() -> str:
+        """返回「计算口径 + 储能策略」说明文字（静态规则，供面板展示）。"""
+        return ("【计算口径】有联网逐时气象时按 12 个月典型日加权成全年，"
+                "否则按典型日 24h × 365；均不含逐年衰减与运维成本，"
+                "为“首年”测算结果。\n"
+                "【如何进主界面】光储收益不会直接并入主界面“年净收益”；"
+                "请点「应用收益」，按“综合年收益 ÷ 首年发电量”折算为"
+                "等效上网电价回填，主界面 IRR 才随之体现。\n"
+                "【储能策略】谷时段只用网电充到 SOC 上限（低买）；"
+                "峰时段只放电补负荷、不充电；平时段仅接受光伏余电充电。"
+                "任意时段光伏余电都优先给电池充电，受功率/SOC/效率约束。\n"
+                "【经济性】储能收益按循环寿命估可用年限与静态回本；"
+                "未计电池衰减与更换成本，结果偏乐观，仅供前期参考。")
+
+    def _parse_hours(self, text: str, default: list) -> list:
         """把「8,9,10」解析成小时列表；非法项忽略，全部非法则回退默认。"""
         try:
-            parts = [int(x.strip()) for x in str(text).replace("，", ",").split(",")
-                     if x.strip() != ""]
+            parts = [int(x.strip()) for x in
+                     str(text).replace("，", ",").split(",") if x.strip() != ""]
             out = sorted({h for h in parts if 0 <= h <= 23})
             return out if out else list(default)
         except Exception:
             return list(default)
 
-    def _get_load_curve(self) -> tuple[list[float], float]:
-        """返回 (24h 负荷 kWh 曲线, 日用电量)。优先用自定义输入，否则用预设形状。"""
+    def _parse_hour_tweaks(self, text: str) -> dict:
+        """解析「18=1.5,19=1.3」形式的小时微调；非法项忽略。"""
+        out = {}
+        for seg in str(text or "").replace("，", ",").split(","):
+            seg = seg.strip()
+            if not seg or "=" not in seg:
+                continue
+            h, _, v = seg.partition("=")
+            try:
+                hi = int(h.strip())
+                fi = float(v.strip())
+            except (TypeError, ValueError):
+                continue
+            if 0 <= hi <= 23 and fi > 0:
+                out[hi] = fi
+        return out
+
+    def _get_load_curve(self):
+        """返回 (24h 负荷 kWh 曲线, 日用电量)。
+
+        优先级：完整 24 点自定义 > 模板(含整体缩放 + 小时微调)。
+        """
         daily = float(self.sp_daily.value())
         txt = (self.edit_load.text() or "").strip()
-        if txt:
+        if txt and "=" not in txt:
             try:
-                vals = [float(x) for x in txt.replace("，", ",").split(",") if x.strip() != ""]
+                vals = [float(x) for x in txt.replace("，", ",").split(",")
+                        if x.strip() != ""]
                 if len(vals) == 24:
-                    # 自定义 24 点：直接使用（不归一化），日用电量=其和
                     return vals, sum(vals)
             except Exception:
                 pass
-        profile = load_storage.LOAD_PROFILES.get(
+        profile = list(load_storage.LOAD_PROFILES.get(
             self.cmb_profile.currentText(),
-            load_storage.LOAD_PROFILES["工商业双峰"])
+            load_storage.LOAD_PROFILES["工商业双峰"]))
+        profile = load_storage.scale_profile(profile,
+                                            float(self.sp_scale.value()))
+        for h, factor in self._parse_hour_tweaks(txt).items():
+            profile = load_storage.blend_profile(profile, h, factor)
         return load_storage.normalize_load_profile(profile, daily), daily
 
     def _collect_tou(self) -> dict:
@@ -3998,14 +4657,154 @@ class LoadStoragePanel(QWidget):
             "flat_price": float(self.sp_flat.value()),
             "valley_price": float(self.sp_valley.value()),
             "feedin_price": float(self.sp_feedin.value()),
-            "peak_hours": self._parse_hours(self.edit_peak_h.text(),
-                                            load_storage.DEFAULT_TOU["peak_hours"]),
-            "valley_hours": self._parse_hours(self.edit_valley_h.text(),
-                                              load_storage.DEFAULT_TOU["valley_hours"]),
+            "peak_hours": self._parse_hours(
+                self.edit_peak_h.text(), load_storage.DEFAULT_TOU["peak_hours"]),
+            "valley_hours": self._parse_hours(
+                self.edit_valley_h.text(), load_storage.DEFAULT_TOU["valley_hours"]),
         }
 
+    # ---------------- 预设用：储能配置存取 ----------------
+    def collect_storage(self) -> dict:
+        """导出本页全部储能与模拟参数，供预设库保存。"""
+        return {
+            "batt_enabled": self.chk_batt.isChecked(),
+            "batt_cap": float(self.sp_batt_cap.value()),
+            "batt_pw": float(self.sp_batt_pw.value()),
+            "eff_c": float(self.sp_eff_c.value()),
+            "eff_d": float(self.sp_eff_d.value()),
+            "soc_min": float(self.sp_soc_min.value()),
+            "soc_max": float(self.sp_soc_max.value()),
+            "batt_cost": float(self.sp_batt_cost.value()),
+            "batt_cycles": float(self.sp_batt_cycles.value()),
+            "daily_kwh": float(self.sp_daily.value()),
+            "load_profile": self.cmb_profile.currentText(),
+            "load_custom": (self.edit_load.text() or ""),
+            "load_scale": float(self.sp_scale.value()),
+            **self._collect_tou(),
+        }
+
+    def apply_storage(self, st: dict):
+        """把预设里的储能/模拟参数回填到本页控件（屏蔽信号避免反复触发）。"""
+        if not isinstance(st, dict) or not st:
+            return
+        st = preset_store.sanitize_storage(st)
+        spins = [
+            (self.sp_batt_cap, "batt_cap"), (self.sp_batt_pw, "batt_pw"),
+            (self.sp_eff_c, "eff_c"), (self.sp_eff_d, "eff_d"),
+            (self.sp_soc_min, "soc_min"), (self.sp_soc_max, "soc_max"),
+            (self.sp_batt_cost, "batt_cost"),
+            (self.sp_batt_cycles, "batt_cycles"),
+            (self.sp_daily, "daily_kwh"), (self.sp_scale, "load_scale"),
+            (self.sp_peak, "peak_price"), (self.sp_flat, "flat_price"),
+            (self.sp_valley, "valley_price"), (self.sp_feedin, "feedin_price"),
+        ]
+        widgets = [s for s, _ in spins] + [
+            self.chk_batt, self.cmb_profile, self.edit_peak_h,
+            self.edit_valley_h, self.edit_load]
+        for wd in widgets:
+            wd.blockSignals(True)
+        try:
+            for spin, key in spins:
+                try:
+                    spin.setValue(float(st[key]))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            self.chk_batt.setChecked(bool(st.get("batt_enabled", True)))
+            prof = st.get("load_profile")
+            if prof in load_storage.LOAD_PROFILES:
+                self.cmb_profile.setCurrentText(prof)
+            self.edit_peak_h.setText(",".join(str(h) for h in st["peak_hours"]))
+            self.edit_valley_h.setText(",".join(str(h) for h in st["valley_hours"]))
+            self.edit_load.setText(st.get("load_custom") or "")
+        finally:
+            for wd in widgets:
+                wd.blockSignals(False)
+        self._auto_ran = False
+
+    # ---------------- 气象 ----------------
+    def set_hourly_weather(self, profile):
+        """接收联网逐时气象档案（12 个月典型日）；None 时退回典型日模型。"""
+        self._hourly_weather = profile or None
+        self._weather_months = list((profile or {}).get("months") or [])
+
+    def _season_months(self) -> list:
+        return list(self._weather_months or [])
+
+    # ---------------- 校验 ----------------
+    def _validate_storage(self) -> list:
+        """校验储能参数范围与冲突，越界控件标红 + 行内红字；返回错误列表。"""
+        errs = []
+        cap = float(self.sp_batt_cap.value())
+        pw = float(self.sp_batt_pw.value())
+        ec = float(self.sp_eff_c.value())
+        ed = float(self.sp_eff_d.value())
+        smin = float(self.sp_soc_min.value())
+        smax = float(self.sp_soc_max.value())
+        bad = set()
+        if self.chk_batt.isChecked():
+            if not (0.5 <= ec <= 1.0):
+                errs.append("充电效率需在 0.50–1.00"); bad.add("ec")
+            if not (0.5 <= ed <= 1.0):
+                errs.append("放电效率需在 0.50–1.00"); bad.add("ed")
+            if not (0.0 <= smin <= 1.0):
+                errs.append("SOC 下限需在 0–1"); bad.add("smin")
+            if not (0.0 <= smax <= 1.0):
+                errs.append("SOC 上限需在 0–1"); bad.add("smax")
+            if smin >= smax:
+                errs.append("SOC 下限必须小于 SOC 上限")
+                bad.update(("smin", "smax"))
+            if cap > 0 and pw > 0 and pw > cap:
+                errs.append(
+                    f"功率 {pw:.0f} kW 大于容量 {cap:.0f} kWh（倍率 >1C），请确认")
+                bad.add("pw")
+        red = "border:1px solid #ef4444;border-radius:3px;"
+        widgets = {"cap": self.sp_batt_cap, "pw": self.sp_batt_pw,
+                   "ec": self.sp_eff_c, "ed": self.sp_eff_d,
+                   "smin": self.sp_soc_min, "smax": self.sp_soc_max}
+        for key, wd in widgets.items():
+            wd.setStyleSheet(red if key in bad else "")
+        if errs:
+            self.lbl_batt_err.setText("；".join(errs))
+            self.lbl_batt_err.setVisible(True)
+        else:
+            self.lbl_batt_err.setVisible(False)
+        return errs
+
+    def _refresh_dcac(self):
+        """刷新容配比显示（DC/AC = 组件容量 ÷ 逆变器额定功率）。"""
+        try:
+            cap = float(self.owner.collect().get("capacity") or 0.0)
+        except Exception:
+            cap = 0.0
+        inv = float(self.sp_inv_kw.value())
+        ratio = solar_model.dc_ac_ratio(cap, inv)
+        if ratio is None:
+            self.lbl_dcac.setText("—（未设逆变器功率）")
+            self.lbl_dcac.setStyleSheet("font-size:11px;color:#94a3b8;")
+            return
+        if ratio > 1.6:
+            color, tip = "#f59e0b", "偏高，限发会明显增加"
+        elif ratio < 1.0:
+            color, tip = "#f59e0b", "偏低，逆变器容量有浪费"
+        else:
+            color, tip = "#10b981", "区间合理"
+        self.lbl_dcac.setText(f"{ratio:.2f}（{tip}）")
+        self.lbl_dcac.setStyleSheet(f"font-size:11px;color:{color};")
+        yr = getattr(self, "_months_result", None)
+        if yr and yr.get("source") == "months":
+            try:
+                clip = float(yr.get("clip_kwh") or 0.0)
+                pct = float(yr.get("clipping_ratio") or 0.0) * 100
+                self.lbl_dcac.setToolTip(
+                    f"容配比 {ratio:.2f}（铭牌容量 ÷ 逆变器功率）\n"
+                    f"实测年发电 {yr.get('pv_year_kwh', 0):,.0f} kWh，"
+                    f"其中限发 {clip:,.0f} kWh（{pct:.2f}%）\n"
+                    "铭牌比值 >1 不一定真削峰：实际出力受辐照与温度折损限制")
+            except Exception:
+                pass
+
+    # ---------------- 主流程 ----------------
     def maybe_auto_run(self):
-        """首次进入本页时自动算一次。"""
         if not self._auto_ran:
             self._auto_ran = True
             self.run()
@@ -4013,30 +4812,150 @@ class LoadStoragePanel(QWidget):
     def run(self):
         """按当前参数执行一次光储模拟（同步，计算量很小）。"""
         try:
+            errs = self._validate_storage()
+            if errs:
+                self.lbl_summary.setText("储能参数有误：" + "；".join(errs))
+                return
             p = self.owner.collect()
             load, daily = self._get_load_curve()
-            pv = load_storage.solar_daily_curve(
-                float(p["capacity"]), float(p["hours"]), float(p["pr"]))
             tou = self._collect_tou()
             price = load_storage.hourly_price_curve(tou)
             enabled = self.chk_batt.isChecked()
-            day = load_storage.simulate_day(
-                load, pv, price,
-                float(self.sp_batt_cap.value()), float(self.sp_batt_pw.value()),
-                float(self.sp_eff_c.value()), float(self.sp_eff_d.value()),
-                float(self.sp_soc_min.value()), float(self.sp_soc_max.value()),
-                enabled, tou)
-            self._day_result = day
-            yr = load_storage.annualize(day)
-            self._render_summary(day, yr, daily, sum(pv), enabled)
-            self._draw_curves(day)
+            inv_kw = float(self.sp_inv_kw.value())
+            noct = float(self.sp_noct.value())
+            tcoef = float(self.sp_temp_coeff.value())
+            soiling = float(self.sp_soiling.value()) / 100.0
+            cap_b = float(self.sp_batt_cap.value())
+            pw_b = float(self.sp_batt_pw.value())
+            ec = float(self.sp_eff_c.value())
+            ed = float(self.sp_eff_d.value())
+            smin = float(self.sp_soc_min.value())
+            smax = float(self.sp_soc_max.value())
+            profile = load_storage.LOAD_PROFILES.get(
+                self.cmb_profile.currentText(),
+                load_storage.LOAD_PROFILES["工商业双峰"])
+            months = self._season_months()
+
+            if months:
+                yr = load_storage.simulate_months(
+                    months, daily, profile, cap_b, pw_b, ec, ed, smin, smax,
+                    enabled, tou, float(p["capacity"]), noct, tcoef,
+                    inv_kw, soiling)
+                yr0 = load_storage.simulate_months(
+                    months, daily, profile, cap_b, pw_b, ec, ed, smin, smax,
+                    False, tou, float(p["capacity"]), noct, tcoef,
+                    inv_kw, soiling)
+                self._day_result = yr["months_detail"][0]["day"]
+                self._months_result = yr
+                pv_daily = yr["pv_year_kwh"] / 365.0
+            else:
+                pv = load_storage.solar_daily_curve(
+                    float(p["capacity"]), float(p["hours"]), float(p["pr"]))
+                day = load_storage.simulate_day(
+                    load, pv, price, cap_b, pw_b, ec, ed, smin, smax,
+                    enabled, tou)
+                self._day_result = day
+                self._months_result = None
+                yr = load_storage.annualize(day)
+                yr0 = load_storage.annualize(load_storage.simulate_day(
+                    load, pv, price, cap_b, pw_b, ec, ed, smin, smax,
+                    False, tou))
+                pv_daily = sum(pv)
+
+            batt_income = yr["arbitrage"] - yr0["arbitrage"]
+            eco = load_storage.battery_economics(
+                cap_b, yr["discharge"], batt_income,
+                float(self.sp_batt_cost.value()),
+                float(self.sp_batt_cycles.value()))
+            self._render_summary(yr, daily, pv_daily, enabled)
+            self._render_batt_eco(batt_income, eco, enabled)
+            self._batt_income = batt_income
+            self._eco = eco
+
+            # 系统损失拆解
+            theory = yr.get("theoretical_kwh")
+            if theory is None:
+                theory = (float(p["capacity"]) * float(p["hours"])
+                          * float(p["pr"]))
+            tf = 1.0
+            if months and theory > 0:
+                tf = max(0.0, 1.0 - float(yr.get("temp_loss_kwh") or 0.0) / theory)
+            self._waterfall = solar_model.loss_waterfall(
+                theory, temp_factor=tf,
+                clipping_ratio=float(yr.get("clipping_ratio") or 0.0))
+
+            # 核心对比（纯光伏 vs 加储能）
+            if months:
+                self._compare = self._compare_from_months(
+                    months, p, daily, tou, profile, cap_b, pw_b, ec, ed,
+                    smin, smax, noct, tcoef, inv_kw, soiling)
+            else:
+                pv = load_storage.solar_daily_curve(
+                    float(p["capacity"]), float(p["hours"]), float(p["pr"]))
+                self._compare = load_storage.compare_pv_vs_storage(
+                    p, load, pv, price, tou, cap_b, pw_b, ec, ed, smin, smax,
+                    float(self.sp_batt_cost.value()),
+                    float(self.sp_batt_cycles.value()))
+            self._render_compare(self._compare, enabled)
+
+            # 三策略并排对比
+            try:
+                if months:
+                    months_cmp = months
+                else:
+                    # 回退：把典型日发电量反推成等效辐照，并复制 12 个月
+                    cap0 = max(1e-9, float(p["capacity"]))
+                    pv0 = load_storage.solar_daily_curve(
+                        float(p["capacity"]), float(p["hours"]),
+                        float(p["pr"]))
+                    irr0 = [v / cap0 * 1000.0 for v in pv0]
+                    months_cmp = [
+                        {"month": m, "label": f"{m}月",
+                         "irradiance": list(irr0),
+                         "temp": [25.0] * 24, "wind": [0.0] * 24}
+                        for m in range(1, 13)]
+                self._strategies = load_storage.compare_strategies(
+                    p, months_cmp, daily, profile, tou, cap_b, pw_b, ec, ed,
+                    smin, smax, float(p["capacity"]), noct, tcoef, inv_kw,
+                    soiling, float(self.sp_batt_cost.value()),
+                    float(self.sp_batt_cycles.value()))
+                self._render_strategy_table()
+            except Exception:
+                self._strategies = None
+
+            if months:
+                self._draw_season_curves(yr)
+            else:
+                self._draw_curves(self._day_result)
+            self._refresh_dcac()
         except Exception as e:
             self.lbl_summary.setText(f"测算失败：{e}")
+            try:
+                applog.log_exception(None, "光储模拟失败")
+            except Exception:
+                pass
 
-    def _render_summary(self, day, yr, daily, pv_daily, enabled):
+    def _compare_from_months(self, months, p, daily, tou, profile, cap_b,
+                             pw_b, ec, ed, smin, smax, noct, tcoef,
+                             inv_kw, soiling):
+        """季节口径下的「纯光伏 vs 加储能」对比（复用统一 IRR 入口）。"""
+        y_pv = load_storage.simulate_months(
+            months, daily, profile, cap_b, pw_b, ec, ed, smin, smax, False,
+            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling)
+        y_bt = load_storage.simulate_months(
+            months, daily, profile, cap_b, pw_b, ec, ed, smin, smax, True,
+            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling)
+        return load_storage._compare_payload(
+            p, y_pv, y_bt, cap_b * float(self.sp_batt_cost.value()))
+
+    # ---------------- 渲染 ----------------
+    def _render_summary(self, yr, daily, pv_daily, enabled):
         f = lambda v: f"{v:,.0f}"
+        src = ("季节/逐时气象（联网）" if yr.get("source") == "months"
+               else "典型日 × 365（未联网）")
         txt = (
-            f"日负荷 {daily:,.0f} kWh · 日光伏 {pv_daily:,.0f} kWh"
+            f"口径：{src}\n"
+            f"日负荷 {daily:,.0f} kWh · 日均光伏 {pv_daily:,.0f} kWh"
             + ("" if enabled else "（储能未启用）") + "\n"
             f"— 年化 —  自发自用 {f(yr['self_use'])} kWh · "
             f"余电上网 {f(yr['export'])} kWh · "
@@ -4046,10 +4965,399 @@ class LoadStoragePanel(QWidget):
             f"年电费节省 {f(yr['saving'])} 元 · "
             f"上网收益 {f(yr['feedin_income'])} 元 · "
             f"综合套利收益 {f(yr['arbitrage'])} 元")
+        if yr.get("source") == "months":
+            txt += (f"\n年发电 {f(yr.get('pv_year_kwh', 0))} kWh · "
+                    f"温度损失 {f(yr.get('temp_loss_kwh', 0))} kWh · "
+                    f"限发 {f(yr.get('clip_kwh', 0))} kWh"
+                    f"（{(yr.get('clipping_ratio') or 0) * 100:.2f}%）")
         self.lbl_summary.setText(txt)
 
+    def _render_batt_eco(self, batt_income, eco, enabled):
+        if not enabled:
+            self.lbl_batt_eco.setText("储能未启用：本页仅为光伏自用/上网测算。")
+            return
+        f = lambda v: f"{v:,.0f}"
+        inv = eco.get("investment", 0.0)
+        cyc = eco.get("annual_cycles")
+        life = eco.get("life_years")
+        pb = eco.get("payback_years")
+        cyc_txt = "—" if not cyc else f"{cyc:,.0f} 次/年"
+        life_txt = "—（年放电量为 0）" if not life else f"{life:,.1f} 年"
+        pb_txt = "无法回本" if not pb else f"{pb:,.1f} 年"
+        head = (f"首年储能收益 {f(batt_income)} 元  ·  "
+                f"电池投资 {f(inv)} 元  ·  年等效循环 {cyc_txt}\n"
+                f"电池可用年限 {life_txt}  ·  储能静态回本 {pb_txt}")
+        tail = "（未计电池衰减与更换成本，收益偏乐观，仅供前期参考）"
+        self.lbl_batt_eco.setText(head + "\n" + tail)
+
+    def _render_compare(self, cmp, enabled):
+        f = lambda v: f"{v:,.0f}"
+        gain = cmp["income_gain"]
+        pv_irr, bt_irr = cmp["pv_irr_pct"], cmp["batt_irr_pct"]
+        irr_txt = ("IRR 无法对比" if (pv_irr is None or bt_irr is None)
+                   else f"IRR {pv_irr:.1f}% → {bt_irr:.1f}%"
+                        f"（{cmp['irr_gain_pt']:+.1f} pt）")
+        pb = cmp["extra_payback_years"]
+        pb_txt = "无法回本" if pb is None else f"{pb:,.1f} 年"
+        arrow = "↑" if gain > 0 else ("↓" if gain < 0 else "→")
+        head = (f"【纯光伏 vs 加储能】年综合收益 {f(cmp['pv_income'])} → "
+                f"{f(cmp['batt_income'])} 元（{arrow}{f(abs(gain))} 元/年）")
+        body = (f"　{irr_txt}　·　多花电池投资 {f(cmp['extra_investment'])} 元，"
+                f"靠收益增量回本 {pb_txt}")
+        extra = (f"余电上网 {f(cmp['pv_export'])} → {f(cmp['batt_export'])} kWh/年"
+                 f"（自用 {f(cmp['pv_self_use'])} → {f(cmp['batt_self_use'])}）")
+        warn = ""
+        if pv_irr is not None and bt_irr is not None and cmp["irr_gain_pt"] < 0:
+            warn = ("\n⚠ 加储能提高了绝对收益，但投资增幅更大，"
+                    "整体 IRR 反而下降——是否加储能取决于你的目标收益率。")
+        txt = head + "\n" + body + "\n" + extra + warn
+        if not enabled:
+            txt = ("【未启用储能】下方对比按“加储能为参照”计算，"
+                   "勾选「启用储能」可查看实际差异。\n" + txt)
+        self.lbl_compare.setText(txt)
+
+    def _render_strategy_table(self):
+        """渲染三策略并排对比（用表格而非等宽长文本，避免撑宽窗口）。"""
+        rows = getattr(self, "_strategies", None) or []
+        t = getattr(self, "tbl_strategies", None)
+        if t is None:
+            return
+        if not rows:
+            t.setRowCount(0)
+            return
+        headers = ["方案", "年收益(元)", "较纯光伏", "上网(kWh)",
+                   "循环/年", "投资(元)", "回本(年)", "IRR"]
+        base = rows[0]
+        t.setColumnCount(len(headers))
+        t.setHorizontalHeaderLabels(headers)
+        t.setRowCount(len(rows))
+        for i, r in enumerate(rows):
+            pb = "无法回本" if not r.get("payback") else f"{r['payback']:.1f}"
+            irr = "—" if r.get("irr_pct") is None else f"{r['irr_pct']:.1f}%"
+            delta = "—" if r is base else f"{r['income'] - base['income']:+,.0f}"
+            cells = [r["label"], f"{r['income']:,.0f}", delta,
+                     f"{r['export']:,.0f}", f"{r['cycles']:,.0f}",
+                     f"{r['invest']:,.0f}", pb, irr]
+            for j, val in enumerate(cells):
+                item = QTableWidgetItem(str(val))
+                item.setTextAlignment(Qt.AlignVCenter | (
+                    Qt.AlignLeft if j == 0 else Qt.AlignRight))
+                t.setItem(i, j, item)
+        t.resizeColumnsToContents()
+        for j in range(t.columnCount()):
+            if t.columnWidth(j) > 150:
+                t.setColumnWidth(j, 150)
+        t.resizeRowsToContents()
+        self._apply_strategy_table_theme()
+
+    def _apply_strategy_table_theme(self):
+        """让三策略对比表跟随深浅主题。"""
+        t = getattr(self, "tbl_strategies", None)
+        if t is None:
+            return
+        dark = bool(getattr(self.owner, "dark_mode", False))
+        bg = "#252526" if dark else "#ffffff"
+        fg = "#e8e8e8" if dark else "#1e293b"
+        border = "#3c3c3c" if dark else "#e5e7eb"
+        head_bg = "#2a2a2a" if dark else "#f1f5f9"
+        head_fg = "#c8c8c8" if dark else "#475569"
+        t.setStyleSheet(
+            f"QTableWidget{{background:{bg};color:{fg};"
+            f"gridline-color:{border};border:1px solid {border};"
+            f"border-radius:4px;}}"
+            f"QHeaderView::section{{background:{head_bg};color:{head_fg};"
+            f"border:none;padding:4px 6px;font-weight:600;}}"
+            f"QTableWidget::item{{padding:3px 6px;}}")
+
+    # ---------------- 图表 ----------------
+    def _draw_placeholder(self):
+        from charts import _palette
+        c = _palette(self.dark)
+        self.fig.set_facecolor(c["bg"])
+        for ax in (self.ax, self.ax_b, self.ax_b2):
+            ax.clear()
+            ax.set_facecolor(c["bg"])
+            ax.set_xticks([]); ax.set_yticks([])
+            for sp in ax.spines.values():
+                sp.set_visible(False)
+        self.ax.text(0.5, 0.5, "等待测算…", transform=self.ax.transAxes,
+                     ha="center", va="center", color=c["text"], fontsize=13,
+                     alpha=0.85)
+        self.canvas.draw()
+
+    def refresh_theme(self):
+        self.dark = bool(getattr(self.owner, "dark_mode", False))
+        self._redraw_chart_view()
+        self._apply_strategy_table_theme()
+
+    def _redraw_chart_view(self):
+        mode = "curves"
+        try:
+            mode = self.cmb_chart.currentData() or "curves"
+        except Exception:
+            pass
+        if mode == "loss" and self._waterfall:
+            self._draw_loss_panel(self._waterfall)
+            return
+        months = self._season_months()
+        if months and self._months_result:
+            self._draw_season_curves(self._months_result)
+        elif self._day_result is not None:
+            self._draw_curves(self._day_result)
+        else:
+            self._draw_placeholder()
+
+    def _style_ax(self, ax, c):
+        for sp in ax.spines.values():
+            sp.set_color(c["spine"])
+        ax.tick_params(colors=c["text"], labelsize=9)
+        ax.xaxis.label.set_color(c["label"])
+        ax.yaxis.label.set_color(c["label"])
+        ax.title.set_color(c["title"])
+        ax.set_axisbelow(True)
+
+    def _draw_loss_panel(self, wf):
+        """画系统损失拆解瀑布图（理论发电 → 各项扣减 → 实际可用）。"""
+        from charts import _palette
+        c = _palette(self.dark)
+        self.fig.set_facecolor(c["bg"])
+        for ax in (self.ax, self.ax_b, self.ax_b2):
+            ax.clear(); ax.set_facecolor(c["bg"])
+        self.ax_b2.set_visible(False)
+        a, b = self.ax, self.ax_b
+
+        steps = wf.get("steps") or []
+        labels = ["理论发电"] + [s["label"] for s in steps] + ["实际可用"]
+        start = wf.get("initial_kwh", 0.0)
+        remain = start
+        bottoms, heights, colors = [0.0], [start], ["#60a5fa"]
+        for s in steps:
+            remain -= s["loss_kwh"]
+            bottoms.append(remain)
+            heights.append(s["loss_kwh"])
+            colors.append("#f87171")
+        bottoms.append(0.0)
+        heights.append(max(0.0, remain))
+        colors.append("#10b981")
+        xs = list(range(len(labels)))
+        a.bar(xs, heights, bottom=bottoms, color=colors,
+              edgecolor=c["bg"], alpha=0.9, width=0.65)
+        for x, (bt, ht) in enumerate(zip(bottoms, heights)):
+            a.text(x, bt + ht * 1.02 + start * 0.004,
+                   f"{ht:,.0f}" if ht > 0 else "0",
+                   ha="center", va="bottom", fontsize=7, color=c["text"])
+        a.set_xticks(xs)
+        a.set_xticklabels(labels, rotation=30, ha="right", fontsize=8)
+        a.set_ylabel("电量 (kWh)")
+        a.set_title(f"系统损失拆解：{start:,.0f} → {max(0.0, remain):,.0f} kWh"
+                    f"（总损失 {wf.get('total_loss_pct', 0) * 100:.1f}%）",
+                    fontsize=10)
+        a.grid(axis="y", color=c["grid"], linewidth=0.8)
+        self._style_ax(a, c)
+
+        if steps:
+            order = sorted(steps, key=lambda s: s["loss_kwh"], reverse=True)
+            names = [s["label"] for s in order]
+            pcts = [s["pct"] * 100 for s in order]
+            ypos = list(range(len(names)))
+            b.barh(ypos, pcts, color="#f87171", alpha=0.85)
+            b.set_yticks(ypos)
+            b.set_yticklabels(names, fontsize=9)
+            b.invert_yaxis()
+            b.set_xlabel("损失比例 (%)")
+            b.set_title("各项损失占比（按损失电量排序）", fontsize=10)
+            b.grid(axis="x", color=c["grid"], linewidth=0.8)
+            self._style_ax(b, c)
+            for y, pv in zip(ypos, pcts):
+                b.text(pv, y, f" {pv:.1f}%", va="center", fontsize=8,
+                       color=c["text"])
+        self.canvas.draw()
+
+    def _draw_season_curves(self, yr):
+        """季节口径：上=逐月日均光伏与月收益，下=所选月典型日功率流。"""
+        from charts import _palette
+        c = _palette(self.dark)
+        self.fig.set_facecolor(c["bg"])
+        months = yr.get("months_detail") or []
+        self.ax_b2.set_visible(False)
+        a, b = self.ax, self.ax_b
+        a.clear(); a.set_facecolor(c["bg"])
+        b.clear(); b.set_facecolor(c["bg"])
+
+        if months:
+            labels = [m["label"] for m in months]
+            pvd = [m["pv_daily"] for m in months]
+            arb = [m["annual"]["arbitrage"] / 1000.0 for m in months]
+            xs = list(range(len(months)))
+            a.bar(xs, pvd, color="#fbbf24", alpha=0.75, width=0.6,
+                  label="日均光伏 (kWh)")
+            a.set_xticks(xs)
+            a.set_xticklabels(labels, fontsize=8)
+            a.set_ylabel("日均光伏 (kWh)")
+            a.set_title("12 个月典型日：日均光伏出力与月收益", fontsize=10)
+            a.grid(axis="y", color=c["grid"], linewidth=0.8)
+            self._style_ax(a, c)
+            a2 = a.twinx()
+            a2.plot(xs, arb, color=c["line"], marker="o", linewidth=1.8,
+                    label="月综合收益 (千元)")
+            a2.set_ylabel("月收益 (千元)")
+            a2.tick_params(colors=c["text"], labelsize=9)
+            a2.yaxis.label.set_color(c["label"])
+            for sp in a2.spines.values():
+                sp.set_color(c["spine"])
+            h1, l1 = a.get_legend_handles_labels()
+            h2, l2 = a2.get_legend_handles_labels()
+            leg = a.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=8)
+            if leg is not None:
+                leg.get_frame().set_facecolor(c["bg"])
+                leg.get_frame().set_edgecolor(c["spine"])
+                for t in leg.get_texts():
+                    t.set_color(c["text"])
+
+        pick = months[0] if months else None
+        try:
+            idx = max(0, min(len(months) - 1, int(self.sp_month.value()) - 1))
+            pick = months[idx] if months else None
+        except Exception:
+            pass
+        if pick:
+            traj = pick["day"]["traj"]
+            hours = list(range(24))
+            b.fill_between(hours, traj["pv"], color="#fbbf24", alpha=0.55,
+                           label="光伏")
+            b.plot(hours, traj["load"], color=c["line"], linewidth=1.8,
+                   label="负荷")
+            b.bar(hours, traj["grid_import"], color="#94a3b8", alpha=0.5,
+                  width=0.7, label="购电")
+            b.set_xticks(range(0, 24, 2))
+            b.set_xlim(-0.5, 23.5)
+            b.set_xlabel("小时")
+            b.set_ylabel("功率 (kWh)")
+            b.set_title(f"{pick['label']}典型日：功率流", fontsize=10)
+            b.grid(axis="y", color=c["grid"], linewidth=0.8)
+            self._style_ax(b, c)
+            leg = b.legend(loc="upper left", fontsize=8, ncol=3)
+            if leg is not None:
+                leg.get_frame().set_facecolor(c["bg"])
+                leg.get_frame().set_edgecolor(c["spine"])
+                for t in leg.get_texts():
+                    t.set_color(c["text"])
+        self.canvas.draw()
+
+    def _draw_curves(self, day):
+        """典型日口径：上=功率流，下=储能充放 + SOC。"""
+        from charts import _palette
+        c = _palette(self.dark)
+        traj = day["traj"]
+        hours = list(range(24))
+        pv, load = traj["pv"], traj["load"]
+        grid, export = traj["grid_import"], traj["export"]
+        chg, dis = traj["batt_charge"], traj["batt_discharge"]
+        soc = traj["soc"]
+        self.fig.set_facecolor(c["bg"])
+        a = self.ax
+        a.clear(); a.set_facecolor(c["bg"])
+        a.fill_between(hours, pv, color="#fbbf24", alpha=0.55, label="光伏出力")
+        a.plot(hours, load, color=c["line"], linewidth=2.0, label="负荷")
+        a.bar(hours, grid, color="#94a3b8", alpha=0.55, width=0.7, label="电网购电")
+        a.plot(hours, export, color="#f87171", linewidth=1.2, linestyle=":",
+               label="余电上网")
+        a.set_ylabel("功率 (kWh)")
+        a.set_title("24h 功率流：负荷 / 光伏 / 购电 / 上网", fontsize=10)
+        a.set_xticks(range(0, 24, 2))
+        a.set_xlim(-0.5, 23.5)
+        a.grid(axis="y", color=c["grid"], linewidth=0.8)
+        self._style_ax(a, c)
+        leg = a.legend(loc="upper left", fontsize=8, framealpha=0.85, ncol=2)
+        if leg is not None:
+            leg.get_frame().set_facecolor(c["bg"])
+            leg.get_frame().set_edgecolor(c["spine"])
+            for t in leg.get_texts():
+                t.set_color(c["text"])
+
+        b = self.ax_b
+        b.clear(); b.set_facecolor(c["bg"])
+        b.bar(hours, chg, color="#38bdf8", alpha=0.75, width=0.7, label="充电")
+        b.bar(hours, [-v for v in dis], color="#10b981", alpha=0.75, width=0.7,
+              label="放电")
+        b.axhline(0, color=c["zero"], linewidth=0.8)
+        b.set_xlabel("小时")
+        b.set_ylabel("充放电 (kWh)")
+        b.set_title("24h 储能充放电与 SOC", fontsize=10)
+        b.set_xticks(range(0, 24, 2))
+        b.set_xlim(-0.5, 23.5)
+        b.grid(axis="y", color=c["grid"], linewidth=0.8)
+        self._style_ax(b, c)
+        self.ax_b2.set_visible(True)
+        b2 = self.ax_b2
+        b2.clear(); b2.set_facecolor(c["bg"])
+        b2.plot(hours, [s * 100 for s in soc], color="#a855f7",
+                linewidth=1.6, linestyle="--", label="SOC(%)")
+        b2.set_ylabel("SOC (%)")
+        b2.set_ylim(0, 105)
+        b2.tick_params(colors=c["text"], labelsize=9)
+        b2.yaxis.label.set_color(c["label"])
+        for sp in b2.spines.values():
+            sp.set_color(c["spine"])
+        l1, lab1 = b.get_legend_handles_labels()
+        l2, lab2 = b2.get_legend_handles_labels()
+        leg2 = b.legend(l1 + l2, lab1 + lab2, loc="upper left", fontsize=8,
+                        framealpha=0.85, ncol=3)
+        if leg2 is not None:
+            leg2.get_frame().set_facecolor(c["bg"])
+            leg2.get_frame().set_edgecolor(c["spine"])
+            for t in leg2.get_texts():
+                t.set_color(c["text"])
+        self.canvas.draw()
+
+    # ---------------- 应用收益 / 导出 ----------------
+    def _apply_income(self):
+        """把光储综合年收益折算为「等效综合电价」写回主界面上网电价。"""
+        if self._day_result is None:
+            self.owner._toast("请先完成一次光储测算，再应用收益", 3000)
+            return
+        if (getattr(self.owner, "chk_lock_price", None) is not None
+                and self.owner.chk_lock_price.isChecked()):
+            self.owner._toast("上网电价已锁定，请先解除锁定再应用收益", 3000)
+            return
+        if self._months_result:
+            yr = self._months_result
+        else:
+            yr = load_storage.annualize(self._day_result)
+        p = self.owner.collect()
+        first_gen = float(p["capacity"]) * float(p["hours"]) * float(p["pr"])
+        if first_gen <= 0:
+            self.owner._toast("首年发电量为 0，无法折算等效电价", 3000)
+            return
+        equiv = round(yr["arbitrage"] / first_gen, 2)
+        cap = float(self.owner.price.maximum())
+        cur = float(self.owner.price.value())
+        if equiv > cap:
+            self.owner._toast(
+                f"等效电价 {equiv:.2f} 元/kWh 超出可填上限 {cap:.2f}，未应用；"
+                f"请手动到主界面调整上网电价", 5000)
+            return
+        ok = QMessageBox.question(
+            self, "确认应用收益",
+            f"将把主界面上网电价由 {cur:.2f} 元/kWh 改为 {equiv:.2f} 元/kWh。\n"
+            f"该值 = 光储综合年收益 {yr['arbitrage']:,.0f} 元 ÷ 首年发电量 "
+            f"{first_gen:,.0f} kWh，作为“等效综合电价”回填。\n是否继续？",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ok != QMessageBox.Yes:
+            return
+        self.owner.price.blockSignals(True)
+        try:
+            self.owner.price.setValue(
+                max(float(self.owner.price.minimum()), equiv))
+        finally:
+            self.owner.price.blockSignals(False)
+        self.owner.on_calc()
+        self.owner._toast(
+            f"已应用等效综合电价 {equiv:.2f} 元/kWh（综合年收益 "
+            f"{yr['arbitrage']:,.0f} 元）", 5000)
+
     def _export_csv(self):
-        """导出 24h 能量流明细 + 年化汇总为 CSV。"""
+        """导出 24h 能量流明细 + 年化汇总（含储能经济性）为 CSV。"""
         if self._day_result is None:
             QMessageBox.information(self, "暂无结果", "请先完成一次测算再导出。")
             return
@@ -4075,19 +5383,45 @@ class LoadStoragePanel(QWidget):
                         round(traj["batt_discharge"][h], 3),
                         round(traj["grid_import"][h], 3),
                         round(traj["export"][h], 3),
-                        round(traj["soc"][h] * 100, 2),
-                    ])
+                        round(traj["soc"][h] * 100, 2)])
                 w.writerow([])
                 w.writerow(["年化汇总", "值"])
-                w.writerow(["自发自用(kWh)", round(day["self_use"] * 365, 1)])
-                w.writerow(["余电上网(kWh)", round(day["export"] * 365, 1)])
-                w.writerow(["电网购电(kWh)", round(day["grid_import"] * 365, 1)])
-                w.writerow(["储能充电(kWh)", round(day["charge"] * 365, 1)])
-                w.writerow(["储能放电(kWh)", round(day["discharge"] * 365, 1)])
-                w.writerow(["充放损耗(kWh)", round(day["loss"] * 365, 1)])
-                w.writerow(["年电费节省(元)", round(day["saving"] * 365, 1)])
-                w.writerow(["上网收益(元)", round(day["feedin_income"] * 365, 1)])
-                w.writerow(["综合套利收益(元)", round(day["arbitrage"] * 365, 1)])
+                yr = (self._months_result
+                      if self._months_result else load_storage.annualize(day))
+                w.writerow(["口径", "季节/逐时" if self._months_result
+                            else "典型日×365"])
+                for k, lab in (("self_use", "自发自用(kWh)"),
+                               ("export", "余电上网(kWh)"),
+                               ("grid_import", "电网购电(kWh)"),
+                               ("charge", "储能充电(kWh)"),
+                               ("discharge", "储能放电(kWh)"),
+                               ("loss", "充放损耗(kWh)"),
+                               ("saving", "年电费节省(元)"),
+                               ("feedin_income", "上网收益(元)"),
+                               ("arbitrage", "综合套利收益(元)")):
+                    w.writerow([lab, round(float(yr.get(k, 0.0)), 1)])
+                if self._months_result:
+                    w.writerow(["年发电(kWh)",
+                                round(float(yr.get("pv_year_kwh", 0)), 1)])
+                    w.writerow(["温度损失(kWh)",
+                                round(float(yr.get("temp_loss_kwh", 0)), 1)])
+                    w.writerow(["限发(kWh)",
+                                round(float(yr.get("clip_kwh", 0)), 1)])
+                eco = getattr(self, "_eco", None)
+                batt_income = getattr(self, "_batt_income", None)
+                if eco and self.chk_batt.isChecked():
+                    w.writerow(["首年储能收益(元)",
+                                round(batt_income or 0.0, 1)])
+                    w.writerow(["电池投资(元)",
+                                round(eco.get("investment", 0.0), 1)])
+                    w.writerow(["年等效循环(次)",
+                                round(eco.get("annual_cycles") or 0.0, 1)])
+                    life = eco.get("life_years")
+                    w.writerow(["电池可用年限(年)",
+                                "—" if life is None else round(life, 1)])
+                    pb = eco.get("payback_years")
+                    w.writerow(["储能静态回本(年)",
+                                "无法回本" if pb is None else round(pb, 1)])
             self.owner._toast(f"已导出：{path}", 5000)
         except Exception as e:
             QMessageBox.warning(self, "导出失败", str(e))
@@ -4108,89 +5442,30 @@ class LoadStoragePanel(QWidget):
         except Exception as e:
             QMessageBox.warning(self, "保存失败", str(e))
 
-    def _draw_placeholder(self):
-        from charts import _palette
-        c = _palette(self.dark)
-        self.ax.clear()
-        self.ax.set_facecolor(c["bg"])
-        self.fig.set_facecolor(c["bg"])
-        self.ax.set_xticks([]); self.ax.set_yticks([])
-        for sp in self.ax.spines.values():
-            sp.set_visible(False)
-        self.ax.text(0.5, 0.5, "等待测算…", transform=self.ax.transAxes,
-                     ha="center", va="center", color=c["text"], fontsize=13,
-                     alpha=0.85)
-        self.canvas.draw()
-
-    def refresh_theme(self):
-        """主题切换时刷新配色并重绘。"""
-        self.dark = bool(getattr(self.owner, "dark_mode", False))
-        if self._day_result is not None:
-            self._draw_curves(self._day_result)
-        else:
-            self._draw_placeholder()
-
-    def _draw_curves(self, day):
-        """画 24h 曲线：光伏出力、负荷、电网购电（堆叠）与储能 SOC。"""
-        from charts import _palette
-        c = _palette(self.dark)
-        traj = day["traj"]
-        hours = list(range(24))
-        pv, load = traj["pv"], traj["load"]
-        grid = traj["grid_import"]
-        soc = traj["soc"]
-
-        self.ax.clear()
-        self.ax.set_facecolor(c["bg"])
-        self.fig.set_facecolor(c["bg"])
-
-        # 光伏出力（面积）与负荷（折线）
-        self.ax.fill_between(hours, pv, color="#fbbf24", alpha=0.55, label="光伏出力")
-        self.ax.plot(hours, load, color=c["line"], linewidth=2.0, label="负荷")
-        # 电网购电（柱）
-        self.ax.bar(hours, grid, color="#94a3b8", alpha=0.55, width=0.7, label="电网购电")
-        self.ax.set_xlabel("小时")
-        self.ax.set_ylabel("功率/电量 (kWh)")
-        self.ax.set_title("24h 负荷 / 光伏 / 购电")
-        self.ax.set_xticks(range(0, 24, 2))
-        self.ax.grid(axis="y", color=c["grid"], linewidth=0.8)
-        self.ax.set_axisbelow(True)
-        for sp in self.ax.spines.values():
-            sp.set_color(c["spine"])
-        self.ax.tick_params(colors=c["text"], labelsize=9)
-        self.ax.xaxis.label.set_color(c["label"])
-        self.ax.yaxis.label.set_color(c["label"])
-        self.ax.title.set_color(c["title"])
-
-        # SOC 右侧副轴（百分比）
-        ax2 = self.ax.twinx()
-        ax2.plot(hours, [s * 100 for s in soc], color="#10b981",
-                 linewidth=1.6, linestyle="--", label="SOC(%)")
-        ax2.set_ylabel("SOC (%)")
-        ax2.set_ylim(0, 105)
-        ax2.tick_params(colors=c["text"], labelsize=9)
-        ax2.yaxis.label.set_color(c["label"])
-        for sp in ax2.spines.values():
-            sp.set_color(c["spine"])
-
-        # 合并图例
-        l1, lab1 = self.ax.get_legend_handles_labels()
-        l2, lab2 = ax2.get_legend_handles_labels()
-        leg = self.ax.legend(l1 + l2, lab1 + lab2, loc="upper left",
-                             fontsize=8, framealpha=0.85)
-        if leg is not None:
-            leg.get_frame().set_facecolor(c["bg"])
-            leg.get_frame().set_edgecolor(c["spine"])
-            for t in leg.get_texts():
-                t.set_color(c["text"])
-        self.canvas.draw()
-
-
 def main():
     app = QApplication(sys.argv)
-    w = MainWindow()
-    w.show()
-    sys.exit(app.exec())
+    # 工程日志：与 projects.db / draft.json 同级，便于排查崩溃与联网问题
+    _log = None
+    try:
+        applog.setup_logging(Path(DB_PATH).parent / "app.log")
+        _log = applog.get_logger()
+        applog.install_excepthook(_log)
+        _log.info("启动 v%s", APP_VERSION)
+    except Exception:
+        _log = None
+    try:
+        w = MainWindow()
+        w.show()
+        _rc = app.exec()
+        if _log:
+            _log.info("正常退出")
+    except Exception:
+        try:
+            applog.log_exception(_log, "主循环异常")
+        except Exception:
+            pass
+        raise
+    sys.exit(_rc)
 
 
 if __name__ == "__main__":

@@ -5,8 +5,11 @@
 不放任何 UI 或财务计算，便于单元测试与复用。
 
 参数保存范围（不含项目名称）：
-    装机容量 / 等效满发小时 / 系统效率 PR / 首年衰减率 / 后续年衰减率
-    / 上网电价 / 总投资 / 年运维成本 / 测算年限
+    主参数：装机容量 / 等效满发小时 / 系统效率 PR / 首年衰减率 / 后续年衰减率
+            / 上网电价 / 总投资 / 年运维成本 / 测算年限
+    储能与模拟扩展参数（可选，旧预设缺失时自动补默认）：
+            电池容量/功率/充放电效率/SOC 上下限/电池单价/循环寿命，
+            日用电量/负荷模板/分时电价/峰谷时段/自定义负荷
 """
 from __future__ import annotations
 
@@ -16,6 +19,15 @@ from pathlib import Path
 # 预设里保存的参数键（顺序即展示/校验顺序）；刻意不含 name（项目名称）
 PRESET_KEYS = ("capacity", "hours", "pr", "d1", "d2",
                "price", "investment", "opex", "years")
+
+# 储能配置 + 光储模拟参数的键（与主参数分开存放，兼容旧预设）
+STORAGE_KEYS = (
+    "batt_enabled", "batt_cap", "batt_pw", "eff_c", "eff_d",
+    "soc_min", "soc_max", "batt_cost", "batt_cycles",
+    "daily_kwh", "load_profile", "load_custom", "load_scale",
+    "peak_price", "flat_price", "valley_price", "feedin_price",
+    "peak_hours", "valley_hours",
+)
 
 # 内置默认预设：与主界面原先写死的两组场景保持一致
 DEFAULT_PRESETS: list[dict] = [
@@ -66,7 +78,7 @@ def sanitize_params(raw: dict) -> dict:
         "pr": _safe_float(raw.get("pr"), 0.80, 0.60, 0.95),
         "d1": _safe_float(raw.get("d1"), 2.0, 0, 10),
         "d2": _safe_float(raw.get("d2"), 0.55, 0, 5),
-        "price": _safe_float(raw.get("price"), 0.5, 0.1, 1.5),
+        "price": _safe_float(raw.get("price"), 0.5, 0.1, 10.0),
         "investment": _safe_float(raw.get("investment"), 100000.0, 0.0001, 5e8),
         "opex": _safe_float(raw.get("opex"), 2000.0, 0, 1e7),
         "years": int(round(_safe_float(raw.get("years"), 25.0, 1, 30))),
@@ -75,19 +87,80 @@ def sanitize_params(raw: dict) -> dict:
 
 
 def _normalize_preset(item: dict) -> dict | None:
-    """把原始条目规整为 {name, params}；名称为空则丢弃该条。"""
+    """把原始条目规整为 {name, params, storage}；名称为空则丢弃该条。"""
     if not isinstance(item, dict):
         return None
     name = str(item.get("name", "")).strip()
     if not name:
         return None
     params = sanitize_params(item.get("params") or item.get("data") or {})
-    return {"name": name, "params": params}
+    storage = sanitize_storage(item.get("storage") or {})
+    return {"name": name, "params": params, "storage": storage}
+
+
+def sanitize_storage(raw: dict) -> dict:
+    """把储能/模拟参数归一化；缺项一律回默认，保证应用预设不会填入非法值。
+
+    全部从原始 dict 取，缺项用与界面一致的默认值兜底。
+    """
+    raw = raw or {}
+
+    def num(key, default, lo, hi):
+        return _safe_float(raw.get(key), default, lo, hi)
+
+    prof = raw.get("load_profile")
+    prof = prof if isinstance(prof, str) and prof.strip() else "工商业双峰"
+    custom = raw.get("load_custom")
+    custom = custom if isinstance(custom, str) else ""
+    return {
+        "batt_enabled": bool(raw.get("batt_enabled", True)),
+        "batt_cap": num("batt_cap", 100.0, 0, 1e6),
+        "batt_pw": num("batt_pw", 50.0, 0, 1e6),
+        "eff_c": num("eff_c", 0.95, 0.5, 1.0),
+        "eff_d": num("eff_d", 0.95, 0.5, 1.0),
+        "soc_min": num("soc_min", 0.10, 0, 1),
+        "soc_max": num("soc_max", 0.90, 0, 1),
+        "batt_cost": num("batt_cost", 1000.0, 0, 10000),
+        "batt_cycles": num("batt_cycles", 6000.0, 100, 20000),
+        "daily_kwh": num("daily_kwh", 240.0, 1, 1e6),
+        "load_profile": prof,
+        "load_custom": custom,
+        "load_scale": num("load_scale", 1.0, 0.1, 5.0),
+        "peak_price": num("peak_price", 1.20, 0, 10),
+        "flat_price": num("flat_price", 0.70, 0, 10),
+        "valley_price": num("valley_price", 0.35, 0, 10),
+        "feedin_price": num("feedin_price", 0.35, 0, 10),
+        "peak_hours": _norm_hours(raw.get("peak_hours"),
+                                  [8, 9, 10, 11, 17, 18, 19, 20]),
+        "valley_hours": _norm_hours(raw.get("valley_hours"),
+                                    [0, 1, 2, 3, 4, 5, 23]),
+    }
+
+
+def _norm_hours(value, default: list[int]) -> list[int]:
+    """把时段输入规整成 0~23 的去重升序列表；支持 "8,9" 字符串或列表。"""
+    try:
+        if isinstance(value, str):
+            parts = [int(x.strip()) for x in value.replace("，", ",").split(",")
+                     if x.strip() != ""]
+        elif isinstance(value, (list, tuple)):
+            parts = [int(x) for x in value]
+        else:
+            return list(default)
+        out = sorted({h for h in parts if 0 <= h <= 23})
+        return out if out else list(default)
+    except Exception:
+        return list(default)
 
 
 def defaults() -> list[dict]:
     """返回内置默认预设的深拷贝（避免调用方意外改动常量）。"""
-    return [{"name": d["name"], "params": dict(d["params"])} for d in DEFAULT_PRESETS]
+    out = []
+    for d in DEFAULT_PRESETS:
+        out.append({"name": d["name"],
+                    "params": dict(d["params"]),
+                    "storage": sanitize_storage({})})
+    return out
 
 
 def load(path: str | Path) -> list[dict]:
@@ -161,5 +234,6 @@ def find(presets: list[dict], name: str) -> dict | None:
     name = (name or "").strip()
     for it in presets:
         if it.get("name") == name:
-            return {"name": it["name"], "params": dict(it["params"])}
+            return {"name": it["name"], "params": dict(it["params"]),
+                    "storage": dict(it.get("storage") or sanitize_storage({}))}
     return None

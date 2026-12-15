@@ -11,12 +11,43 @@ from PyInstaller.utils.hooks import (
 SPEC_DIR = os.path.abspath(SPECPATH if 'SPECPATH' in globals() else os.getcwd())
 ICON_PATH = os.path.join(SPEC_DIR, 'assets', 'pv-calc.ico')
 
-# 1. 强制收集 Matplotlib 的全部数据文件（字体、样式、matplotlibrc 等）
-# 这是防止打包后图表变方块或报错的关键
-datas = collect_data_files('matplotlib')
+# 1. 收集 Matplotlib 数据文件（matplotlibrc / 字体 / 样式等），并做瘦身过滤。
+#    collect_data_files 返回逐文件的 (src, dest) 列表，dest 形如
+#    'matplotlib/mpl-data/fonts/ttf'。运行时用不到的整类直接丢掉：
+#      - mpl-data/sample_data   示例数据（0.5MB）
+#      - mpl-data/images        工具栏图标（本项目无交互工具栏，0.16MB）
+#      - fonts/afm             仅 PostScript 输出用（0.74MB）
+#      - fonts/pdfcorefonts    仅 PDF 输出用（0.62MB）
+#      - fonts/ttf 除 DejaVuSans.ttf 外的 39 个字体（约 6.0MB）
+#        （程序强制使用中文字体，DejaVuSans 仅作 matplotlib 默认回退，
+#          负责数字/符号/坐标轴，必须保留）
+_KEEP_TTF = {'dejavusans.ttf'}
+_DROP_PREFIXES = (
+    'matplotlib/mpl-data/sample_data',
+    'matplotlib/mpl-data/images',
+    'matplotlib/mpl-data/fonts/afm',
+    'matplotlib/mpl-data/fonts/pdfcorefonts',
+)
 
-# 2. 手动添加 QSS 样式表和电价 JSON 数据
-# 打包后会被放到 _MEIPASS/src/ 下（与 resource_path 的 _MEIPASS/src 对齐）
+
+def _keep_mpl_data(entry):
+    """按目标路径过滤 matplotlib 数据文件；True 表示保留。"""
+    import os as _os
+    dest = (entry[1] or '').replace('\\', '/').lower()
+    for pref in _DROP_PREFIXES:
+        if dest.startswith(pref):
+            return False
+    # ttf 字体只留 DejaVuSans（其它字重/字族用不到）
+    if dest.endswith('/mpl-data/fonts/ttf'):
+        base = _os.path.basename((entry[0] or '').replace('\\', '/')).lower()
+        return base in _KEEP_TTF
+    return True
+
+
+_mpl_all = collect_data_files('matplotlib')
+datas = [e for e in _mpl_all if _keep_mpl_data(e)]
+print('[spec] matplotlib datas: %d -> %d entries' % (len(_mpl_all), len(datas)))
+
 datas += [
     ('src/style.qss', 'src'),
     ('src/style_dark.qss', 'src'),
@@ -137,6 +168,28 @@ a = Analysis(
         'matplotlib.backends.backend_wx',
         'matplotlib.backends.backend_wxagg',
         'matplotlib.backends.backend_nbagg',
+        # 瘦身：测试代码与示例数据运行时用不到
+        'matplotlib.tests',
+        'matplotlib.testing',
+        'matplotlib.backends.backend_qt5agg',   # 本项目用 PySide6/qtagg，不需要 PyQt5 后端
+        'matplotlib.backends.backend_qt4agg',
+        'matplotlib.backends.backend_pdf',      # 只保存 PNG，不需要 PDF 后端
+        'matplotlib.backends.backend_svg',
+        'matplotlib.backends.backend_ps',
+        'matplotlib.backends.backend_cairo',
+        # 可选/无关依赖
+        'IPython',
+        'jupyter',
+        'notebook',
+        'pytest',
+        'PIL.ImageQt',                          # PIL 的 Qt 桥接（本项目不用）
+        'setuptools',
+        'pkg_resources',                        # 若被依赖会导致启动变慢
+        'lib2to3',
+        'unittest2',
+        'numpy.f2py',                           # Fortran 接口，纯运行不需要
+        'numpy.testing',
+        'numpy.distutils',
     ],
     win_no_prefer_redirects=False,
     win_private_assemblies=False,

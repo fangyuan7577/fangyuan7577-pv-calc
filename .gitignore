@@ -32,6 +32,10 @@ _qrcode_tmp.png
 # 用户本地预设库（运行时自动创建；首次缺失时由程序写入默认预设）
 presets.json
 
+# ===== 工程日志（运行时生成，不入库）=====
+*.log
+app.log*
+
 # ===== PyInstaller 构建产物 =====
 build/
 dist/
