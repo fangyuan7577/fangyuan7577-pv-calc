@@ -41,29 +41,17 @@ jobs:
           path: dist/pv-calc.exe
           if-no-files-found: error
 
-      # 当推送 tag（v*）时，创建 GitHub Release 并把 exe 作为附件直接供下载。
-      # Release 正文取 releases/<tag>.md（例如 releases/v4.1.md）；
-      # 文件不存在时 body_path 会让 action 报错，所以先用 shell 判断并只传存在的路径。
-      - name: Resolve release notes
-        if: startsWith(github.ref, 'refs/tags/')
-        id: notes
-        shell: bash
-        run: |
-          NOTE="releases/${{ github.ref_name }}.md"
-          if [ -f "$NOTE" ]; then
-            echo "body_path=$NOTE" >> "$GITHUB_OUTPUT"
-            echo "使用发布说明：$NOTE"
-          else
-            echo "body_path=" >> "$GITHUB_OUTPUT"
-            echo "未找到 $NOTE，Release 正文留空"
-          fi
-
+      # 当推送 tag（v*）时，创建/更新 GitHub Release 并把 exe 作为附件供下载。
+      # 正文取 releases/<tag>.md（如 releases/v4.1.md）。
+      # 注意：不要把可能为空的路径写成 `body_path=` 输出——action-gh-release 里
+      # `if (config.input_body_path)` 对空字符串是 falsy，会静默回退到空 body。
+      # 这里直接给固定路径：文件不存在时 action 只打印警告并回退，不影响发布。
       - name: Publish to GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
-          body_path: ${{ steps.notes.outputs.body_path }}
+          body_path: releases/${{ github.ref_name }}.md
           files: dist/pv-calc.exe
           fail_on_unmatched_files: true
