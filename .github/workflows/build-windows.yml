@@ -6,10 +6,18 @@ on:
       - main
     tags:
       - "v*"
-  workflow_dispatch:   # 允许在 GitHub 网页上手动点击触发
+  workflow_dispatch:   # 允许在 GitHub 网页上手动触发
+    inputs:
+      refresh_release_body:
+        description: '只刷新 Release 正文，填 tag 名（如 v4.1）；留空则正常构建'
+        required: false
+        default: ''
 
 jobs:
   build:
+    # 手动触发并且填了 refresh_release_body 时，只跑下面的 refresh-body，
+    # 不重复构建 exe（省 5 分钟）
+    if: github.event_name != 'workflow_dispatch' || inputs.refresh_release_body == ''
     runs-on: windows-latest
 
     # 关键：GITHUB_TOKEN 默认只读，创建 Release/上传附件需要 contents: write
@@ -55,3 +63,59 @@ jobs:
           body_path: releases/${{ github.ref_name }}.md
           files: dist/pv-calc.exe
           fail_on_unmatched_files: true
+
+  # ---- 手动刷新 Release 正文（不重新构建 exe）----
+  # 场景：Release 已存在但正文为空。action-gh-release 对已存在的 Release 会
+  # 判定 "metadata unchanged" 而跳过正文更新，所以这里直接用 API PATCH。
+  refresh-body:
+    if: github.event_name == 'workflow_dispatch' && inputs.refresh_release_body != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Update release body via API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.refresh_release_body }}
+        run: |
+          set -euo pipefail
+          NOTE="releases/${TAG}.md"
+          if [ ! -f "$NOTE" ]; then
+            echo "::error::找不到 $NOTE"
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          tag = os.environ["TAG"]
+          note = f"releases/{tag}.md"
+          body = open(note, encoding="utf-8").read()
+          token = os.environ["GH_TOKEN"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          api = "https://api.github.com"
+
+          def call(url, method="GET", payload=None):
+              data = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(
+                  url, data=data, method=method,
+                  headers={"Authorization": f"token {token}",
+                           "Accept": "application/vnd.github+json",
+                           "User-Agent": "pv-calc-workflow",
+                           "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  return json.loads(r.read().decode() or "{}")
+
+          rel = call(f"{api}/repos/{repo}/releases/tags/{tag}")
+          print(f"found release id={rel['id']} body_len={len(rel.get('body') or '')}")
+          updated = call(f"{api}/repos/{repo}/releases/{rel['id']}",
+                         "PATCH", {"body": body})
+          print(f"updated: name={updated.get('name')} "
+                f"body_len={len(updated.get('body') or '')}")
+          if len(updated.get("body") or "") < 100:
+              raise SystemExit("正文写入失败")
+          print("OK: release body updated")
+          PY
