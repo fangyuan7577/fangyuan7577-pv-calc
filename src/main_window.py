@@ -312,7 +312,7 @@ class WeatherWorker(QThread):
 # 当前软件版本号；检查更新时与 GitHub 最新 Release 的 tag 比较。
 # 唯一源头：界面标题、关于窗口的短版本号都由 APP_VERSION 派生，改版本只改这一行。
 # 注意：发版时另需手动同步 version_info.txt（exe 文件属性）与 README.md / releases/<tag>.md。
-APP_VERSION = "4.1.0"
+APP_VERSION = "4.2.0"
 APP_VERSION_DISPLAY = "v" + ".".join(APP_VERSION.split(".")[:2])   # 形如 v4.1
 GITHUB_OWNER = "fangyuan7577"
 GITHUB_REPO = "fangyuan7577-pv-calc"
