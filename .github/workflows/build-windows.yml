@@ -14,7 +14,33 @@ on:
         default: ''
 
 jobs:
+  # 单元测试网关：构建 exe 前先跑测试，任何用例失败都不进入打包/发布。
+  # 只跑纯计算与存储/导出等无界面用例；GUI 冒烟用例在 windows-latest 上以离屏
+  # （QT_QPA_PLATFORM=offscreen，见 src/conftest.py）运行。
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r src/requirements-lock.txt
+
+      - name: Run unit tests
+        env:
+          QT_QPA_PLATFORM: offscreen
+        working-directory: src
+        run: python -m pytest -q
+
   build:
+    needs: test
     # 手动触发并且填了 refresh_release_body 时，只跑下面的 refresh-body，
     # 不重复构建 exe（省 5 分钟）
     if: github.event_name != 'workflow_dispatch' || inputs.refresh_release_body == ''
