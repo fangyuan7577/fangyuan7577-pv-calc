@@ -239,6 +239,12 @@ def export_html(params: dict, out_path: str | Path,
   }}
   .banner h1 {{ margin: 0; font-size: 24px; font-weight: 700; }}
   .banner .sub {{ margin: 8px 0 0; font-size: 13px; opacity: .9; }}
+  /* 页眉免责条：与结论同屏、高对比，避免被"专业外观"淹没 */
+  .banner .disclaim {{
+    margin: 12px 0 0; padding: 8px 12px; border-radius: 8px;
+    background: rgba(255,255,255,.16); border: 1px solid rgba(255,255,255,.45);
+    font-size: 12.5px; font-weight: 700; letter-spacing: .3px;
+  }}
 
   /* 卡片 */
   .card {{
@@ -324,6 +330,7 @@ def export_html(params: dict, out_path: str | Path,
     <p class="sub">测算年限 {esc(params['years'])} 年 &nbsp;|&nbsp;
        装机容量 {esc(params['capacity'])} kW &nbsp;|&nbsp;
        本报告由光伏项目收益测算器生成</p>
+    <p class="disclaim">⚠ 售前快速估算，仅供参考：不构成设计、采购或融资依据；不替代 PVsyst/SAM 等工程仿真与专业财务测算。</p>
   </div>
 
   <div class="card">

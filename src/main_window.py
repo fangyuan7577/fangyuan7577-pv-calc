@@ -4371,10 +4371,12 @@ class LoadStoragePanel(QWidget):
         lf.addRow("日用电量", self.sp_daily)
         lf.addRow("整体缩放", self.sp_scale)
         self.edit_load = QLineEdit()
-        self.edit_load.setPlaceholderText("如 18=1.5,19=1.3（仅改这两小时）")
+        self.edit_load.setPlaceholderText(
+            "微调如 18=1.5,19=1.3；或粘贴 24 点(小时)/96 点(15分钟)负荷数据")
         self.edit_load.setToolTip(
-            "少量编辑：格式「小时=系数」，多个用逗号分隔；留空表示不改。"
-            "若要整体 24 点覆盖，请填 24 个逗号分隔的数字。")
+            "两种用法：① 少量编辑：格式「小时=系数」，多个用逗号分隔；"
+            "② 粘贴完整负荷数据：24 个(小时级) 或 96 个(15 分钟级) 逗号分隔数值，"
+            "96 点会自动按每 4 点聚合成 1 小时。留空表示用上方模板。")
         lf.addRow("小时微调", self.edit_load)
         left.addWidget(load_box)
 
@@ -4689,7 +4691,7 @@ class LoadStoragePanel(QWidget):
     def _get_load_curve(self):
         """返回 (24h 负荷 kWh 曲线, 日用电量)。
 
-        优先级：完整 24 点自定义 > 模板(含整体缩放 + 小时微调)。
+        优先级：完整 24 点自定义 > 96 点(15 分钟)自定义(自动聚合) > 模板(含整体缩放 + 小时微调)。
         """
         daily = float(self.sp_daily.value())
         txt = (self.edit_load.text() or "").strip()
@@ -4699,6 +4701,10 @@ class LoadStoragePanel(QWidget):
                         if x.strip() != ""]
                 if len(vals) == 24:
                     return vals, sum(vals)
+                if len(vals) == 96:
+                    # 15 分钟级数据：每 4 个点聚合为 1 小时（求和即该小时电量）
+                    hourly = [sum(vals[i:i + 4]) for i in range(0, 96, 4)]
+                    return hourly, sum(hourly)
             except Exception:
                 pass
         profile = list(load_storage.LOAD_PROFILES.get(
@@ -5040,6 +5046,19 @@ class LoadStoragePanel(QWidget):
                     f"温度损失 {f(yr.get('temp_loss_kwh', 0))} kWh · "
                     f"限发 {f(yr.get('clip_kwh', 0))} kWh"
                     f"（{(yr.get('clipping_ratio') or 0) * 100:.2f}%）")
+            # 温度折损快速提示：全年辐照加权折损%，并给出最热月均温（夏季折损更高）
+            theory = float(yr.get("theoretical_kwh") or 0.0)
+            tloss = float(yr.get("temp_loss_kwh") or 0.0)
+            details = yr.get("months_detail") or []
+            hot = max(details, key=lambda d: d.get("avg_temp") or -99) if details else None
+            parts = []
+            if theory > 0:
+                parts.append(f"全年温度折损约 {tloss / theory * 100:.1f}%")
+            if hot is not None:
+                parts.append(f"最热月 {hot.get('label', '')} 均温 "
+                             f"{hot.get('avg_temp', 0):.1f}℃（夏季折损更高）")
+            if parts:
+                txt += "\n— 温度折损 —  " + "；".join(parts)
         self.lbl_summary.setText(txt)
 
     def _render_batt_eco(self, batt_income, eco, enabled):
