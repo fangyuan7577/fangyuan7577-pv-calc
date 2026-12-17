@@ -1,5 +1,10 @@
-name: Build Windows EXE
+name: Test & Build Windows EXE
 
+# 触发策略（避免每次存代码都打包）：
+#   - push 到 main        → 只跑 test（日常保存代码不打包，省 CI 时长）
+#   - push 标签 v*        → test → build → 发布 Release（正式发版）
+#   - 手动 workflow_dispatch → 留空 refresh_release_body 时 test+build；
+#                              填了 tag 则只刷新 Release 正文
 on:
   push:
     branches:
@@ -9,7 +14,7 @@ on:
   workflow_dispatch:   # 允许在 GitHub 网页上手动触发
     inputs:
       refresh_release_body:
-        description: '只刷新 Release 正文，填 tag 名（如 v4.1）；留空则正常构建'
+        description: '只刷新 Release 正文，填 tag 名（如 v4.1）；留空则跑 test+build'
         required: false
         default: ''
 
@@ -17,7 +22,10 @@ jobs:
   # 单元测试网关：构建 exe 前先跑测试，任何用例失败都不进入打包/发布。
   # 只跑纯计算与存储/导出等无界面用例；GUI 冒烟用例在 windows-latest 上以离屏
   # （QT_QPA_PLATFORM=offscreen，见 src/conftest.py）运行。
+  # push 到 main 时也跑本 job，作为「代码是否健康」的守护，但不打包。
   test:
+    # 手动触发且填了 refresh_release_body 时只需刷正文，不必跑测试
+    if: github.event_name != 'workflow_dispatch' || inputs.refresh_release_body == ''
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -41,9 +49,11 @@ jobs:
 
   build:
     needs: test
-    # 手动触发并且填了 refresh_release_body 时，只跑下面的 refresh-body，
-    # 不重复构建 exe（省 5 分钟）
-    if: github.event_name != 'workflow_dispatch' || inputs.refresh_release_body == ''
+    # 只在「推 v* 标签」或「手动触发且未要求刷正文」时打包。
+    # 关键：push 到 main 不再打包（日常存代码不烧 CI），只有正式发版才构建 exe。
+    if: >
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.refresh_release_body == '')
     runs-on: windows-latest
 
     # 关键：GITHUB_TOKEN 默认只读，创建 Release/上传附件需要 contents: write
