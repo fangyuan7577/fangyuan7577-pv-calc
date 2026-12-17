@@ -90,49 +90,49 @@ DEFAULT_PRESETS: list[dict] = [
         "name": "户用·华东（浙江）",
         "params": {
             "capacity": 10, "hours": 1150, "pr": 0.80, "d1": 2, "d2": 0.55,
-            "price": 0.68, "investment": 35000, "opex": 300, "years": 25,
+            "price": 0.4153, "investment": 35000, "opex": 300, "years": 25,
         },
     },
     {
         "name": "户用·华南（广东）",
         "params": {
             "capacity": 12, "hours": 1150, "pr": 0.80, "d1": 2, "d2": 0.55,
-            "price": 0.70, "investment": 42000, "opex": 360, "years": 25,
+            "price": 0.4530, "investment": 42000, "opex": 360, "years": 25,
         },
     },
     {
         "name": "工商业·华东（江苏）",
         "params": {
             "capacity": 1000, "hours": 1200, "pr": 0.82, "d1": 2, "d2": 0.60,
-            "price": 0.71, "investment": 3500000, "opex": 35000, "years": 25,
+            "price": 0.3910, "investment": 3500000, "opex": 35000, "years": 25,
         },
     },
     {
         "name": "工商业·华北（山东）",
         "params": {
             "capacity": 1000, "hours": 1350, "pr": 0.82, "d1": 2, "d2": 0.60,
-            "price": 0.64, "investment": 3500000, "opex": 35000, "years": 25,
+            "price": 0.3949, "investment": 3500000, "opex": 35000, "years": 25,
         },
     },
     {
         "name": "工商业·西北（甘肃）",
         "params": {
             "capacity": 1000, "hours": 1600, "pr": 0.83, "d1": 2, "d2": 0.60,
-            "price": 0.45, "investment": 3400000, "opex": 35000, "years": 25,
+            "price": 0.3078, "investment": 3400000, "opex": 35000, "years": 25,
         },
     },
     {
         "name": "工商业·华北（河北）",
         "params": {
             "capacity": 1000, "hours": 1400, "pr": 0.82, "d1": 2, "d2": 0.60,
-            "price": 0.62, "investment": 3450000, "opex": 35000, "years": 25,
+            "price": 0.3644, "investment": 3450000, "opex": 35000, "years": 25,
         },
     },
     {
         "name": "工商业·西南（四川）",
         "params": {
             "capacity": 1000, "hours": 1000, "pr": 0.81, "d1": 2, "d2": 0.60,
-            "price": 0.62, "investment": 3550000, "opex": 35000, "years": 25,
+            "price": 0.4012, "investment": 3550000, "opex": 35000, "years": 25,
         },
     },
 ]

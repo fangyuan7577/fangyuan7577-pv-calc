@@ -556,7 +556,7 @@ class MainWindow(QMainWindow):
         self.pr = self._spin(0.60, 0.95, 0.80, 2, "")
         self.d1 = self._spin(0, 10, 2, 2, " %")
         self.d2 = self._spin(0, 5, 0.55, 2, " %")
-        self.price = self._spin(0.1, 1.5, 0.5, 2, " 元/kWh")
+        self.price = self._spin(0.1, 1.5, 0.5, 4, " 元/kWh")  # 4 位小数：容纳燃煤基准价(如 0.3910)
         self.investment = self._spin(1, 5e8, 100000, 0, " 元")
         self.opex = self._spin(0, 1e7, 2000, 0, " 元/年")
         self.years = self._spin(1, 30, 25, 0, " 年")
@@ -2319,11 +2319,17 @@ class MainWindow(QMainWindow):
 
         # ---- 3) 电价回填：按“省-市”取参考电价（若已锁定电价则跳过，不覆盖）----
         price = get_price(province, sel_city)
+        # 待核省份（如陕西多来源、西藏无基准价）给醒目提示，避免被当成权威值
+        from prices import province_meta as _pmeta
+        _meta = _pmeta(province) or {}
+        _review_hint = ""
+        if _meta.get("needs_review"):
+            _review_hint = f"（⚠ 该省电价待核：{_meta.get('note') or '数据来源待确认'}）"
         price_locked = (getattr(self, "chk_lock_price", None)
                         and self.chk_lock_price.isChecked())
         if price is not None and price_locked:
             status = (f"✅ 已成功获取 {sel_city} 气象数据（日照/温度 {avg_tmax:.1f}℃）；"
-                      f"已锁定电价（{self.price.value():.2f} 元/kWh），未用参考价覆盖")
+                      f"已锁定电价（{self.price.value():.2f} 元/kWh），未用参考价覆盖{_review_hint}")
         elif price is not None:
             self.price.blockSignals(True)
             try:
@@ -2331,10 +2337,10 @@ class MainWindow(QMainWindow):
             finally:
                 self.price.blockSignals(False)
             status = (f"✅ 已成功获取 {sel_city} 气象数据（日照/温度 {avg_tmax:.1f}℃）"
-                      f"及 {province} 参考电价 {price:.2f} 元/kWh")
+                      f"及 {province} 上网基准价 {price:.4f} 元/kWh{_review_hint}")
         else:
             status = (f"✅ 已成功获取 {sel_city} 气象数据（日照/温度 {avg_tmax:.1f}℃）；"
-                      f"未匹配到参考电价，请手动输入")
+                      f"未匹配到参考电价，请手动输入{_review_hint}")
 
         # 逐时气象已就绪：标记状态并立即按真实季节曲线重算一次
         if hourly_profile:

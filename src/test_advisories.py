@@ -49,7 +49,7 @@ def test_province_profile_known():
     info = preset_store.province_profile("江苏省")
     assert info is not None
     assert 1100 <= info["hours"] <= 1300
-    assert info["price"] == pytest.approx(0.66)   # 首个城市南京市
+    assert info["price"] == pytest.approx(0.3910)  # 江苏省燃煤基准价（2026-12）
     assert "资源区" in info["zone_name"]
 
 
@@ -71,7 +71,7 @@ def test_on_apply_region_fills_hours_and_price(win):
     win.region_combo.setCurrentText("江苏省")
     win.on_apply_region()
     assert win.hours.value() == pytest.approx(1200)
-    assert win.price.value() == pytest.approx(0.66)
+    assert win.price.value() == pytest.approx(0.3910)   # 江苏省燃煤基准价
 
 
 def test_on_apply_region_unknown_does_not_crash(win):
