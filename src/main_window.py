@@ -755,6 +755,16 @@ class MainWindow(QMainWindow):
         self.lbl_extra_metrics.setTextInteractionFlags(Qt.TextSelectableByMouse)
         summary_outer.addWidget(self.lbl_extra_metrics)
 
+        # 常驻「已固定关键假设」提示：提醒用户这些值不会随参数变化，避免误读结果
+        self.lbl_assumptions = QLabel(
+            "⚠ 固定假设：税前·全自有资金·不含融资/税/残值；年运维恒定（不含通胀、"
+            "逆变器更换、保险清洗）；售前快速估算，不作设计/融资依据。")
+        self.lbl_assumptions.setObjectName("metricCaption")
+        self.lbl_assumptions.setWordWrap(True)
+        self.lbl_assumptions.setStyleSheet("font-size:11px;color:#b45309;")
+        self.lbl_assumptions.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        summary_outer.addWidget(self.lbl_assumptions)
+
         # 第二个行：评级徽标 + 功能操作按钮
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
