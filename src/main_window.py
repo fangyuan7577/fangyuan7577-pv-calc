@@ -492,6 +492,20 @@ class MainWindow(QMainWindow):
         preset_layout.addWidget(self.btn_apply_preset)
         preset_layout.addWidget(self.btn_manage_presets)
         left.addWidget(preset_group)
+
+        # 按地区快速套参数：选省份 → 自动带出参考电价与资源区推荐等效满发小时（可再微调）
+        region_group = QGroupBox("按地区套参数")
+        region_layout = QHBoxLayout(region_group)
+        self.region_combo = QComboBox()
+        self.region_combo.addItem("（选择省份）")
+        self.region_combo.addItems(list(preset_store.PROVINCE_PROFILE.keys()))
+        self.btn_apply_region = QPushButton("套用")
+        self.btn_apply_region.setToolTip(
+            "按所选省份带出参考电价与该地区推荐等效满发小时（售前经验值，可再微调）")
+        self.btn_apply_region.clicked.connect(self.on_apply_region)
+        region_layout.addWidget(self.region_combo, 1)
+        region_layout.addWidget(self.btn_apply_region)
+        left.addWidget(region_group)
         # 预设从本地 JSON 加载并填充下拉框（失败自动回退默认）
         self._reload_presets()
 
@@ -3084,6 +3098,40 @@ class MainWindow(QMainWindow):
             pass
         self.on_calc()
         self._toast(f"已应用预设「{name}」并完成计算（含储能配置）", 4000)
+
+    def on_apply_region(self):
+        """按所选省份套用地区模板：回填参考电价与资源区推荐等效满发小时（可再微调）。"""
+        province = self.region_combo.currentText()
+        info = preset_store.province_profile(province)
+        if info is None:
+            self._toast("请先选择一个省份", 3000)
+            return
+        # 回填等效满发小时（夹到控件合法区间）
+        lo, hi = self.hours.minimum(), self.hours.maximum()
+        hours_val = max(lo, min(hi, int(info["hours"])))
+        # 回填电价（若锁定电价则跳过，尊重用户的锁定）
+        price_locked = (getattr(self, "chk_lock_price", None)
+                        and self.chk_lock_price.isChecked())
+        self.hours.blockSignals(True)
+        try:
+            self.hours.setValue(hours_val)
+        finally:
+            self.hours.blockSignals(False)
+        msg = f"已套用「{province}」：等效小时 {hours_val}h（{info['zone_name']}）"
+        if info.get("price") is not None:
+            if price_locked:
+                msg += f"；电价已锁定未覆盖（{self.price.value():.2f} 元/kWh）"
+            else:
+                self.price.blockSignals(True)
+                try:
+                    self.price.setValue(float(info["price"]))
+                finally:
+                    self.price.blockSignals(False)
+                msg += f"；参考电价 {info['price']:.2f} 元/kWh"
+        else:
+            msg += "；未匹配到参考电价，请手动填写"
+        self.on_calc()
+        self._toast(msg, 6000)
 
     def on_manage_presets(self):
         """打开「管理预设」弹窗。"""

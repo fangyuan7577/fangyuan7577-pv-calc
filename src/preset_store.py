@@ -39,6 +39,50 @@ RESOURCE_ZONES: list[dict] = [
     {"name": "四类资源区（川渝黔）", "hours_lo": 900, "hours_hi": 1100},
 ]
 
+# 省 → (资源区序号 0–3, 推荐等效满发小时)。数值为售前经验值，非精确资源评估，
+# 仅用于「按地区快速套参数」给出可微调的起点，减少销售乱填。
+# 约定：某项 hours 必须落在其资源区 [hours_lo, hours_hi] 内（见 test_advisories 自洽校验）。
+PROVINCE_PROFILE: dict[str, tuple[int, int]] = {
+    # 一类（西北高辐照，1500–1800）
+    "甘肃省": (0, 1600), "青海省": (0, 1650), "宁夏回族自治区": (0, 1600),
+    "新疆维吾尔自治区": (0, 1600), "内蒙古自治区": (0, 1550),
+    # 二类（华北/东北，1300–1500）
+    "山东省": (1, 1350), "河北省": (1, 1400), "山西省": (1, 1400),
+    "辽宁省": (1, 1400), "吉林省": (1, 1380), "黑龙江省": (1, 1350),
+    "北京市": (1, 1350), "天津市": (1, 1350), "河南省": (1, 1300),
+    # 三类（华东/华南，1100–1300）
+    "江苏省": (2, 1200), "浙江省": (2, 1150), "安徽省": (2, 1180),
+    "福建省": (2, 1150), "广东省": (2, 1150), "上海市": (2, 1150),
+    "湖北省": (2, 1150), "湖南省": (2, 1150), "江西省": (2, 1120),
+    "云南省": (2, 1200), "陕西省": (2, 1250), "海南省": (2, 1250),
+    # 四类（川渝黔等弱辐照，900–1100）
+    "四川省": (3, 1000), "重庆市": (3, 1000), "贵州省": (3, 1000),
+    "广西壮族自治区": (3, 1050),
+}
+
+
+def province_profile(province: str) -> dict | None:
+    """按省份返回地区模板：{zone_name, hours, price}。
+
+    - hours 取该省推荐等效满发小时；
+    - price 取该省首个城市参考电价（prices.py，失败则 None）；
+    - 省份未知返回 None。
+    """
+    info = PROVINCE_PROFILE.get((province or "").strip())
+    if not info:
+        return None
+    zi, hours = info
+    zone_name = RESOURCE_ZONES[zi]["name"] if 0 <= zi < len(RESOURCE_ZONES) else ""
+    price = None
+    try:
+        import prices
+        cities = prices.city_names(province)
+        if cities:
+            price = prices.get_price(province, cities[0])
+    except Exception:
+        price = None
+    return {"zone_name": zone_name, "hours": hours, "price": price}
+
 # 内置默认预设：「行业 × 地区」矩阵，尽量给出贴近实际的初始值，减少销售乱填导致失真。
 # 电价以各省参考电价（prices.py / pricing_data.json）为锚，容量/小时按行业与资源区取典型值。
 DEFAULT_PRESETS: list[dict] = [

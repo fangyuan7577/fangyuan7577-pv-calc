@@ -44,6 +44,42 @@ def test_resource_zones_ordered_and_sane():
     assert zones[0]["hours_lo"] >= zones[-1]["hours_lo"]
 
 
+# ---------------- 地区联动 ----------------
+def test_province_profile_known():
+    info = preset_store.province_profile("江苏省")
+    assert info is not None
+    assert 1100 <= info["hours"] <= 1300
+    assert info["price"] == pytest.approx(0.66)   # 首个城市南京市
+    assert "资源区" in info["zone_name"]
+
+
+def test_province_profile_unknown_returns_none():
+    assert preset_store.province_profile("火星省") is None
+    assert preset_store.province_profile("") is None
+
+
+def test_every_profile_hours_within_zone_bounds():
+    """每个省的推荐小时应落在其资源区区间内（数据自洽）。"""
+    for prov in preset_store.PROVINCE_PROFILE:
+        info = preset_store.province_profile(prov)
+        zi = preset_store.PROVINCE_PROFILE[prov][0]
+        z = preset_store.RESOURCE_ZONES[zi]
+        assert z["hours_lo"] <= info["hours"] <= z["hours_hi"], prov
+
+
+def test_on_apply_region_fills_hours_and_price(win):
+    win.region_combo.setCurrentText("江苏省")
+    win.on_apply_region()
+    assert win.hours.value() == pytest.approx(1200)
+    assert win.price.value() == pytest.approx(0.66)
+
+
+def test_on_apply_region_unknown_does_not_crash(win):
+    win.region_combo.setCurrentText("（选择省份）")
+    win.on_apply_region()   # 不应抛异常
+
+
+
 # ---------------- 口径提示 ----------------
 def test_advisory_peak_valley_too_small(win):
     p = win.ls_panel
