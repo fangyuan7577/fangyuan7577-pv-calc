@@ -29,20 +29,66 @@ STORAGE_KEYS = (
     "peak_hours", "valley_hours",
 )
 
-# 内置默认预设：与主界面原先写死的两组场景保持一致
+# 太阳能资源区参考（等效满发小时，年）：用于默认预设与"等效小时超出本区常见范围"提示。
+# 数值为售前经验区间（非精确资源评估），仅供快速筛选参考。
+#   一类（西北高辐照）≈1500–1800h；二类≈1300–1500h；三类≈1100–1300h；四类（川渝黔）≈900–1100h
+RESOURCE_ZONES: list[dict] = [
+    {"name": "一类资源区（西北）", "hours_lo": 1500, "hours_hi": 1800},
+    {"name": "二类资源区（华北/东北）", "hours_lo": 1300, "hours_hi": 1500},
+    {"name": "三类资源区（华东/华南）", "hours_lo": 1100, "hours_hi": 1300},
+    {"name": "四类资源区（川渝黔）", "hours_lo": 900, "hours_hi": 1100},
+]
+
+# 内置默认预设：「行业 × 地区」矩阵，尽量给出贴近实际的初始值，减少销售乱填导致失真。
+# 电价以各省参考电价（prices.py / pricing_data.json）为锚，容量/小时按行业与资源区取典型值。
 DEFAULT_PRESETS: list[dict] = [
     {
-        "name": "户用光伏典型场景",
+        "name": "户用·华东（浙江）",
         "params": {
-            "capacity": 10, "hours": 1200, "pr": 0.80, "d1": 2, "d2": 0.55,
-            "price": 0.55, "investment": 35000, "opex": 300, "years": 25,
+            "capacity": 10, "hours": 1150, "pr": 0.80, "d1": 2, "d2": 0.55,
+            "price": 0.68, "investment": 35000, "opex": 300, "years": 25,
         },
     },
     {
-        "name": "工商业典型场景",
+        "name": "户用·华南（广东）",
         "params": {
-            "capacity": 1000, "hours": 1100, "pr": 0.82, "d1": 2, "d2": 0.60,
-            "price": 0.60, "investment": 3500000, "opex": 35000, "years": 25,
+            "capacity": 12, "hours": 1150, "pr": 0.80, "d1": 2, "d2": 0.55,
+            "price": 0.70, "investment": 42000, "opex": 360, "years": 25,
+        },
+    },
+    {
+        "name": "工商业·华东（江苏）",
+        "params": {
+            "capacity": 1000, "hours": 1200, "pr": 0.82, "d1": 2, "d2": 0.60,
+            "price": 0.71, "investment": 3500000, "opex": 35000, "years": 25,
+        },
+    },
+    {
+        "name": "工商业·华北（山东）",
+        "params": {
+            "capacity": 1000, "hours": 1350, "pr": 0.82, "d1": 2, "d2": 0.60,
+            "price": 0.64, "investment": 3500000, "opex": 35000, "years": 25,
+        },
+    },
+    {
+        "name": "工商业·西北（甘肃）",
+        "params": {
+            "capacity": 1000, "hours": 1600, "pr": 0.83, "d1": 2, "d2": 0.60,
+            "price": 0.45, "investment": 3400000, "opex": 35000, "years": 25,
+        },
+    },
+    {
+        "name": "工商业·华北（河北）",
+        "params": {
+            "capacity": 1000, "hours": 1400, "pr": 0.82, "d1": 2, "d2": 0.60,
+            "price": 0.62, "investment": 3450000, "opex": 35000, "years": 25,
+        },
+    },
+    {
+        "name": "工商业·西南（四川）",
+        "params": {
+            "capacity": 1000, "hours": 1000, "pr": 0.81, "d1": 2, "d2": 0.60,
+            "price": 0.62, "investment": 3550000, "opex": 35000, "years": 25,
         },
     },
 ]

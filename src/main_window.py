@@ -2288,6 +2288,11 @@ class MainWindow(QMainWindow):
             return
         avg_daily = sum(valid) / len(valid)          # kWh/m²/日 ≈ 日均等效小时
         annual_hours = avg_daily * 365               # 年均等效满发小时 (h/年)
+        # 辐照合理性区间：日均 1–9 kWh/m² 属正常（约 365–3285 h/年）；越界提示数据可能异常
+        if not (1.0 <= avg_daily <= 9.0):
+            self._toast(
+                f"⚠ 日均辐照 {avg_daily:.2f} kWh/m² 超出常见范围(1–9)，"
+                f"气象数据可能异常，请核对", 8000)
 
         # 回填到 self.hours（夹到控件合法区间），屏蔽信号不触发计算
         lo, hi = self.hours.minimum(), self.hours.maximum()
@@ -4426,6 +4431,12 @@ class LoadStoragePanel(QWidget):
         self.lbl_batt_err.setStyleSheet("color:#ef4444;font-size:11px;")
         self.lbl_batt_err.setVisible(False)
         bf.addRow("", self.lbl_batt_err)
+        # 口径提示（软提示，不阻断计算）：容配比极端 / 峰谷价差过小 / 电池偏大 / 等效小时越界
+        self.lbl_advisory = QLabel("")
+        self.lbl_advisory.setWordWrap(True)
+        self.lbl_advisory.setStyleSheet("color:#b45309;font-size:11px;")
+        self.lbl_advisory.setVisible(False)
+        bf.addRow("", self.lbl_advisory)
         self.sp_batt_cost = self._spin(0, 10000,
                                        load_storage.DEFAULT_BATT_COST_PER_KWH,
                                        0, " 元/kWh")
@@ -4835,6 +4846,36 @@ class LoadStoragePanel(QWidget):
             self.lbl_batt_err.setVisible(False)
         return errs
 
+    def _collect_advisories(self) -> list:
+        """收集「口径提示」（不阻断计算，仅提醒可能失真/不合理的输入组合）。"""
+        adv = []
+        try:
+            p = self.owner.collect()
+        except Exception:
+            return adv
+        cap = float(p.get("capacity") or 0.0)
+        inv = float(self.sp_inv_kw.value())
+        # 1) 容配比极端
+        ratio = solar_model.dc_ac_ratio(cap, inv)
+        if ratio is not None and (ratio > 2.0 or ratio < 0.6):
+            adv.append(f"容配比 {ratio:.2f} 偏离常见区间（1.0–1.6），限发或逆变器浪费可能较大，请复核")
+        # 2) 峰谷价差过小（储能套利意义不大）
+        if self.chk_batt.isChecked():
+            peak = float(self.sp_peak.value())
+            valley = float(self.sp_valley.value())
+            if peak - valley < 0.2:
+                adv.append(f"峰谷价差仅 {peak - valley:.2f} 元/kWh，储能套利空间很小，收益可能被高估")
+            # 3) 电池容量严重超出日负荷
+            daily = float(self.sp_daily.value())
+            batt = float(self.sp_batt_cap.value())
+            if daily > 0 and batt > daily * 3:
+                adv.append(f"电池容量 {batt:.0f} kWh 已超日用电量 {daily:.0f} kWh 的 3 倍，配置可能偏大")
+        # 4) 等效小时偏离资源区常见范围（主参数）
+        hours = float(p.get("hours") or 0.0)
+        if hours and not (900 <= hours <= 1800):
+            adv.append(f"等效满发小时 {hours:.0f}h 超出常见资源区范围（900–1800h），请核对是否为本地区年值")
+        return adv
+
     def _refresh_dcac(self):
         """刷新容配比显示（DC/AC = 组件容量 ÷ 逆变器额定功率）。"""
         try:
@@ -4881,6 +4922,16 @@ class LoadStoragePanel(QWidget):
             if errs:
                 self.lbl_summary.setText("储能参数有误：" + "；".join(errs))
                 return
+            # 口径提示（软提示，不阻断）
+            try:
+                advisories = self._collect_advisories()
+            except Exception:
+                advisories = []
+            if advisories:
+                self.lbl_advisory.setText("⚠ 口径提示：" + "；".join(advisories))
+                self.lbl_advisory.setVisible(True)
+            else:
+                self.lbl_advisory.setVisible(False)
             p = self.owner.collect()
             load, daily = self._get_load_curve()
             tou = self._collect_tou()
