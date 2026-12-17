@@ -67,6 +67,10 @@ d2, b2, h2 = collect_all('PySide6.QtGui')
 pyside_datas += d2; pyside_binaries += b2; pyside_hiddenimports += h2
 d3, b3, h3 = collect_all('PySide6.QtWidgets')
 pyside_datas += d3; pyside_binaries += b3; pyside_hiddenimports += h3
+
+# 3.0 瘦身：PySide6 的 DLL/插件由 PyInstaller 的 PySide6 hook 在 Analysis 阶段自动收集，
+#     在 spec 变量阶段改 binaries 改不动它；因此统一在 Analysis 之后过滤 a.binaries（见第 6 节）。
+
 datas += pyside_datas
 binaries = pyside_binaries
 
@@ -76,6 +80,9 @@ binaries = pyside_binaries
 numpy_datas, numpy_binaries, numpy_hiddenimports = collect_all('numpy')
 datas += numpy_datas
 binaries += numpy_binaries
+
+# 3.2 PIL AVIF 解码器（7.5MB）的剔除同样放在 Analysis 之后（见第 6 节），
+#     因为它由 PIL hook 在 Analysis 阶段收集。
 
 # 4. 隐藏导入：matplotlib 的 Qt 后端 + PySide6 核心模块
 hiddenimports = collect_submodules('matplotlib.backends.backend_qtagg')
@@ -195,6 +202,39 @@ a = Analysis(
     win_private_assemblies=False,
     noarchive=False,
 )
+
+# 6. 瘦身（在 Analysis 之后，对 hook 已收集的 a.binaries / a.datas 统一过滤）：
+#    剔除本程序完全用不到的 Qt 模块 DLL/插件与 PIL AVIF 解码器。
+#    - 不用 QML/Quick/PDF/虚拟键盘（界面纯 QWidget + matplotlib）
+#    - 图片/二维码仅用 PNG/JPEG，不用 AVIF
+#    保守保留 opengl32sw.dll（软件 OpenGL 回退，无 GPU 机器可能依赖）与 Qt6Network。
+import os as _os6
+
+_DROP_DLL_KEYWORDS = (
+    'qt6quick', 'qt6qml', 'qt6pdf', 'qt6virtualkeyboard',
+    'qtvirtualkeyboardplugin', 'qtvkb', 'qpdf',
+)
+_DROP_EXACT_BASE = {'_avif.cp313-win_amd64.pyd'}
+
+
+def _keep_binary6(entry):
+    src = (entry[0] or '').replace('\\', '/').lower()
+    dest = (entry[1] or '').replace('\\', '/').lower()
+    base = _os6.path.basename(src)
+    if '/qml/' in dest or '/translations/' in dest:
+        return False
+    if base in _DROP_EXACT_BASE or '_avif' in base:
+        return False
+    if '.pyd' in base or '.dll' in base:
+        for kw in _DROP_DLL_KEYWORDS:
+            if kw in base:
+                return False
+    return True
+
+
+_b6 = len(a.binaries)
+a.binaries = [e for e in a.binaries if _keep_binary6(e)]
+print('[spec] a.binaries filtered: %d -> %d' % (_b6, len(a.binaries)))
 
 # 5. PyInstaller 6.x 标准 onefile：PYZ 只吃 a.pure；
 #    EXE 传 a.binaries / a.datas（不再有 a.zipfiles，也不再传 cipher）。
