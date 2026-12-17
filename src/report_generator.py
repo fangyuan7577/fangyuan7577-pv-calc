@@ -21,7 +21,11 @@ PARAM_LABELS = {
 
 
 def _compute(params: dict) -> dict:
-    """统一走 calculator.compute_project，避免与 UI / 批量路径重复实现。"""
+    """统一走 calculator.compute_project，避免与 UI / 批量路径重复实现。
+
+    params 内若带 peak_temp_c（主页面 collect 会带），compute_project 自动采用，
+    因此报告与主页面温度折损口径一致，不会出现「同一项目两处数字不同」。
+    """
     return compute_project(params)
 
 
@@ -97,6 +101,14 @@ def export_csv(params: dict, out_path: str | Path) -> Path:
                     round(r["payback"], 2) if r["payback"] is not None else "无法回收"])
         w.writerow(["IRR",
                     f"{r['irr']*100:.2f}%" if r["irr"] is not None else "无法计算"])
+        rate_pct = f"{(r.get('discount_rate') or 0) * 100:.1f}%"
+        w.writerow([f"净现值 NPV（折现率 {rate_pct}）",
+                    round(r["npv"], 2) if r.get("npv") is not None else "—"])
+        w.writerow([f"动态回收期（折现 {rate_pct}）",
+                    round(r["dynamic_payback"], 2)
+                    if r.get("dynamic_payback") is not None else "无法回收"])
+        w.writerow(["平准化度电成本 LCOE (元/kWh)",
+                    round(r["lcoe"], 4) if r.get("lcoe") is not None else "—"])
         w.writerow([])
 
         w.writerow(["年份", "发电量 (kWh)", "衰减率", "净收益 (元)",
@@ -136,6 +148,11 @@ def export_html(params: dict, out_path: str | Path,
 
     payback_txt = f"{r['payback']:.2f} 年" if r["payback"] is not None else "无法回收"
     irr_txt = f"{r['irr']*100:.2f}%" if r["irr"] is not None else "无法计算"
+    npv_txt = f"{r['npv']:,.0f} 元" if r.get("npv") is not None else "—"
+    dpayback_txt = (f"{r['dynamic_payback']:.2f} 年"
+                    if r.get("dynamic_payback") is not None else "无法回收")
+    lcoe_txt = f"{r['lcoe']:.4f} 元/kWh" if r.get("lcoe") is not None else "—"
+    rate_pct = f"{(r.get('discount_rate') or 0) * 100:.1f}%"
 
     # 评级（与软件红绿灯同口径）
     try:
@@ -325,6 +342,14 @@ def export_html(params: dict, out_path: str | Path,
       IRR：<strong style="color:{c['accent']}">{irr_txt}</strong>
       &nbsp;&nbsp;<span class="badge">{esc(verdict) if verdict else '—'}</span>
     </p>
+    <div class="metrics" style="margin-top:12px">
+      <div class="metric"><div class="v">{npv_txt}</div>
+        <div class="k">净现值 NPV（折现率 {rate_pct}）</div></div>
+      <div class="metric"><div class="v">{dpayback_txt}</div>
+        <div class="k">动态回收期（折现 {rate_pct}）</div></div>
+      <div class="metric"><div class="v">{lcoe_txt}</div>
+        <div class="k">平准化度电成本 LCOE</div></div>
+    </div>
   </div>
 
   {('<div class="card"><h2>图表分析</h2>' + chart_section + '</div>') if chart_section else ''}
@@ -348,6 +373,25 @@ def export_html(params: dict, out_path: str | Path,
         {year_rows}
       </tbody>
     </table>
+  </div>
+
+  <div class="card">
+    <h2>测算说明与假设</h2>
+    <p style="margin:0 0 8px;color:{c['muted']}">
+      本报告由「光伏项目收益测算器」生成，定位为<b>售前快速估算工具</b>，
+      用于前期机会筛选与客户沟通，<b>不构成设计、采购或融资依据</b>。
+    </p>
+    <ul style="margin:0 0 8px;padding-left:20px;line-height:1.7">
+      <li><b>口径</b>：税前、全自有资金（不含融资杠杆与建设期利息），期末不计残值。</li>
+      <li><b>收入</b>：按首年发电量与单一结算电价测算，不含电价逐年调整、补贴与绿证以外的政策收益。</li>
+      <li><b>发电量</b>：首年发电量 = 装机容量 × 等效满发小时 × 系统效率；逐年按首年衰减率与后续年衰减率递减。</li>
+      <li><b>成本</b>：年运维成本恒定，不含通胀、保险、清洗、逆变器更换等。</li>
+      <li><b>温度</b>：主测算按当地日均最高温近似折损（&gt;25℃ 每度 0.4%）；光储页采用逐时 NOCT 模型。</li>
+      <li><b>指标</b>：IRR 为项目内部收益率；NPV 与动态回收期按 {rate_pct} 折现；LCOE 为平准化度电成本。</li>
+    </ul>
+    <p style="margin:0;color:{c['muted']};font-size:12px">
+      数据来源：参数为用户输入；联网时辐照/温度为 Open-Meteo 公开数据（再分析格点，未经地面站校准）。
+    </p>
   </div>
 
   <p class="foot">

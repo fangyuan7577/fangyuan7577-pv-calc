@@ -238,15 +238,24 @@ class WeatherWorker(QThread):
             lon = float(top["longitude"])
             resolved_name = top.get("name") or self.city
 
-            # 2) 太阳能/辐照 + 最高气温 API（daily shortwave_radiation_sum, temperature_2m_max）
-            solar_url = "https://api.open-meteo.com/v1/forecast"
+            # 2) 历史气象（archive，整年逐时 + 逐日），一次请求拿到 12 个月
+            #    旧实现用 forecast 接口只取「未来 7 天」，导致光储页年化实际只覆盖 1 个月。
+            #    改用 archive 接口取「最近约一年」的实况：逐日辐照/最高温回填等效小时与温度，
+            #    逐时辐照/温度/风速聚合 12 个月典型日驱动光储季节性模拟。
+            import datetime as _dt
+            _end = _dt.date.today() - _dt.timedelta(days=6)   # archive 有约 5 天延迟
+            _start = _end - _dt.timedelta(days=365)
+            solar_url = "https://archive-api.open-meteo.com/v1/archive"
             solar_params = {
                 "latitude": lat,
                 "longitude": lon,
+                "start_date": _start.isoformat(),
+                "end_date": _end.isoformat(),
                 "daily": "shortwave_radiation_sum,temperature_2m_max",
+                "hourly": "shortwave_radiation,temperature_2m,wind_speed_10m",
                 "timezone": "auto",
             }
-            solar_resp = requests.get(solar_url, params=solar_params, timeout=self.timeout)
+            solar_resp = requests.get(solar_url, params=solar_params, timeout=max(self.timeout, 20.0))
             solar_resp.raise_for_status()
             solar = solar_resp.json()
 
@@ -275,20 +284,23 @@ class WeatherWorker(QThread):
             temp_valid = [t for t in temps if t is not None]
             avg_tmax = (sum(temp_valid) / len(temp_valid)) if temp_valid else 0.0
 
-            # 3) 逐时辐照/温度/风速：驱动光储的季节性与逐时模拟。
-            #    单独请求，失败不阻断主流程（拿不到就退回典型日模型）。
-            hourly_profile = None
-            try:
-                h_resp = requests.get(
-                    "https://api.open-meteo.com/v1/forecast",
-                    params={"latitude": lat, "longitude": lon,
-                            "hourly": "shortwave_radiation,temperature_2m,wind_speed_10m",
-                            "timezone": "auto", "forecast_days": 7},
-                    timeout=self.timeout)
-                h_resp.raise_for_status()
-                hourly_profile = _build_hourly_profile(h_resp.json())
-            except Exception:
-                hourly_profile = None
+            # 3) 逐时辐照/温度/风速：直接复用上面 archive 那次请求的 hourly 部分
+            #    （整年 1–12 月），驱动光储的季节性与逐时模拟。
+            #    若 archive 未返回 hourly（个别坐标/日期），再单独请求 forecast 兜底，
+            #    仍失败则 hourly_profile=None，光储页退回「典型日×365」并标注未联网。
+            hourly_profile = _build_hourly_profile(solar)
+            if hourly_profile is None:
+                try:
+                    h_resp = requests.get(
+                        "https://api.open-meteo.com/v1/forecast",
+                        params={"latitude": lat, "longitude": lon,
+                                "hourly": "shortwave_radiation,temperature_2m,wind_speed_10m",
+                                "timezone": "auto", "forecast_days": 7},
+                        timeout=self.timeout)
+                    h_resp.raise_for_status()
+                    hourly_profile = _build_hourly_profile(h_resp.json())
+                except Exception:
+                    hourly_profile = None
 
             self.finished_ok.emit(resolved_name, lat, lon,
                                   rad_kwh, sun_hours, dates, float(avg_tmax),
@@ -297,8 +309,11 @@ class WeatherWorker(QThread):
             self.failed.emit("网络连接失败或城市不存在")
 
 
-# 当前软件版本号；检查更新时与 GitHub 最新 Release 的 tag 比较
+# 当前软件版本号；检查更新时与 GitHub 最新 Release 的 tag 比较。
+# 唯一源头：界面标题、关于窗口的短版本号都由 APP_VERSION 派生，改版本只改这一行。
+# 注意：发版时另需手动同步 version_info.txt（exe 文件属性）与 README.md / releases/<tag>.md。
 APP_VERSION = "4.1.0"
+APP_VERSION_DISPLAY = "v" + ".".join(APP_VERSION.split(".")[:2])   # 形如 v4.1
 GITHUB_OWNER = "fangyuan7577"
 GITHUB_REPO = "fangyuan7577-pv-calc"
 
@@ -360,7 +375,7 @@ class MainWindow(QMainWindow):
     def __init__(self, db_path: Path | str | None = None):
         super().__init__()
         self.db_path = Path(db_path) if db_path else DB_PATH
-        self.setWindowTitle("光伏项目收益测算器 v4.1")
+        self.setWindowTitle(f"光伏项目收益测算器 {APP_VERSION_DISPLAY}")
         self.resize(1120, 740)
         # 标题栏左上角图标：不设的话会显示 Qt 默认图标
         self._setup_window_icon()
@@ -733,7 +748,14 @@ class MainWindow(QMainWindow):
             # 每个指标等分拉伸，窗口变窄时同步收缩而不是撑宽窗口
             summary_layout.addLayout(b, 1)
 
-        # 第二行：评级徽标 + 功能操作按钮
+        # 次要指标行：NPV / 动态回收期 / LCOE（一行紧凑文本，避免再加卡片撑宽窗口）
+        self.lbl_extra_metrics = QLabel("")
+        self.lbl_extra_metrics.setObjectName("metricCaption")
+        self.lbl_extra_metrics.setWordWrap(True)
+        self.lbl_extra_metrics.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        summary_outer.addWidget(self.lbl_extra_metrics)
+
+        # 第二个行：评级徽标 + 功能操作按钮
         action_row = QHBoxLayout()
         action_row.setSpacing(8)
 
@@ -2289,6 +2311,11 @@ class MainWindow(QMainWindow):
         if hourly_profile:
             n_months = len((hourly_profile or {}).get("months") or [])
             status += f"　·　已同步 {n_months} 个月典型日逐时数据到光储模拟"
+            # 护栏：气象未覆盖满 12 个月时，光储年化会只按已有月份加权（year_days<365），
+            # 结果不可信，必须显式提示，避免把「部分月份」误当「全年」。
+            if n_months < 12:
+                status += ("　⚠ 仅覆盖 %d 个月，光储年化结果仅供参考"
+                           "（建议改用整年历史气象）" % n_months)
             try:
                 if getattr(self, "ls_panel", None) is not None:
                     self.ls_panel.set_hourly_weather(hourly_profile)
@@ -2519,12 +2546,14 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(22, 18, 22, 16)
         lay.setSpacing(10)
 
-        title = QLabel("光伏项目收益测算器 v4.1")
+        title = QLabel(f"光伏项目收益测算器 {APP_VERSION_DISPLAY}")
         f = title.font(); f.setPointSize(f.pointSize() + 3); f.setBold(True)
         title.setFont(f)
         lay.addWidget(title)
 
-        sub = QLabel("专业的新能源前期测算工具\n基于 PySide6 + Matplotlib 构建")
+        sub = QLabel("面向售前/销售的前期快速估算工具\n"
+                     "用于机会筛选与客户沟通，不构成设计或融资依据\n"
+                     "基于 PySide6 + Matplotlib 构建")
         sub.setWordWrap(True)
         lay.addWidget(sub)
 
@@ -2596,6 +2625,10 @@ class MainWindow(QMainWindow):
             "investment": self._invest_value_yen(),
             "opex": self.opex.value(),
             "years": int(self.years.value()),
+            # 联网取到的当地日均最高温（供 compute_project 温度折损）。
+            # 未联网/未取数时为 None，calculate 阶段不做温度折损（与旧行为一致）。
+            # 纳入 collect 使报告导出、蒙特卡洛、批量等入口温度口径自动一致。
+            "peak_temp_c": getattr(self, "_local_temperature", None),
         }
 
     # ---------------- 草稿自动保存 / 恢复 ----------------
@@ -3161,6 +3194,12 @@ class MainWindow(QMainWindow):
                 f"首年净收益：{r['first_net']:,.0f} 元",
                 "静态回收期：无法回收" if payback is None else f"静态回收期：{payback:.2f} 年",
                 "IRR：无法计算" if irr is None else f"IRR：{irr * 100:.2f}%",
+                ("NPV：—" if r.get("npv") is None
+                 else f"NPV：{r['npv']:,.0f} 元"),
+                ("动态回收期：无法回收" if r.get("dynamic_payback") is None
+                 else f"动态回收期：{r['dynamic_payback']:.2f} 年"),
+                ("LCOE：—" if r.get("lcoe") is None
+                 else f"LCOE：{r['lcoe']:.4f} 元/kWh"),
                 f"末年累计现金流：{r['final_cum']:,.0f} 元",
             ]
             self.result.setPlainText("\n".join(lines))
@@ -3178,6 +3217,16 @@ class MainWindow(QMainWindow):
                 self.chk_green_cert.isChecked())
             self.metric_co2.setText(f"{env['co2_ton']:,.1f} 吨")
             self.metric_cert.setText(f"{cert['revenue']:,.0f} 元")
+            # 次要指标：NPV / 动态回收期 / LCOE（折现率随 params 的 discount_rate）
+            rate_pct = f"{(r.get('discount_rate') or 0) * 100:.1f}%"
+            npv_txt = (f"{r['npv']:,.0f} 元" if r.get("npv") is not None else "—")
+            dpb = r.get("dynamic_payback")
+            dpb_txt = f"{dpb:.2f} 年" if dpb is not None else "无法回收"
+            lcoe_txt = (f"{r['lcoe']:.4f} 元/kWh"
+                        if r.get("lcoe") is not None else "—")
+            self.lbl_extra_metrics.setText(
+                f"NPV（折现 {rate_pct}）：{npv_txt}　·　"
+                f"动态回收期：{dpb_txt}　·　LCOE：{lcoe_txt}")
             self._update_irr_badge(r["irr_pct"])
             # 缓存本次结果摘要，供“复制摘要”与二维码使用
             self._last_summary = {
@@ -3824,7 +3873,7 @@ class MonteCarloPanel(QWidget):
         self.lbl_tornado.setWordWrap(True)
         self.lbl_tornado.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._add_collapsible(right, "mc_tornado",
-                              "敏感性排序（影响最大的因素）",
+                              "单因素敏感度扫描（非全局敏感度）",
                               self.lbl_tornado, expanded=False)
 
         self.lbl_summary = QLabel("切换到本页将自动按当前参数模拟一次…")
@@ -4100,8 +4149,8 @@ class MonteCarloPanel(QWidget):
         parts = [f"{i}. {r['label']} {r['low']:.1f}%～{r['high']:.1f}%"
                  f"（摆动 {r['swing']:.2f}pt）"
                  for i, r in enumerate(rows, 1)]
-        head = (f"敏感性排序（基准 IRR {base:.2f}%）：影响最大 → 最小"
-                if base is not None else "敏感性排序：")
+        head = (f"单因素敏感度扫描（基准 IRR {base:.2f}%）：各因素单独 ±幅度，影响最大 → 最小"
+                if base is not None else "单因素敏感度扫描（非全局敏感度）：")
         self.lbl_tornado.setText(head + "\n" + "　".join(parts))
 
     def _style_ax(self, ax, c):
@@ -4154,7 +4203,7 @@ class MonteCarloPanel(QWidget):
                     for t in leg.get_texts():
                         t.set_color(c["text"])
             a.set_xlabel("IRR (%)")
-            a.set_title("敏感性排序（单因素 ±幅度 → IRR 区间）", fontsize=10)
+            a.set_title("单因素敏感度扫描（各因素单独 ±幅度 → IRR 区间）", fontsize=10)
             a.grid(axis="x", color=c["grid"], linewidth=0.8)
             self._style_ax(a, c)
 
@@ -4236,7 +4285,7 @@ class MonteCarloPanel(QWidget):
                 rows = sens.get("rows") or []
                 if rows:
                     w.writerow([])
-                    w.writerow(["敏感性排序", "因素", "IRR低(%)",
+                    w.writerow(["单因素敏感度扫描", "因素", "IRR低(%)",
                                 "IRR高(%)", "摆动(pt)"])
                     for i, r in enumerate(rows, 1):
                         w.writerow([i, r["label"], round(r["low"], 2),
@@ -4840,26 +4889,30 @@ class LoadStoragePanel(QWidget):
                 yr = load_storage.simulate_months(
                     months, daily, profile, cap_b, pw_b, ec, ed, smin, smax,
                     enabled, tou, float(p["capacity"]), noct, tcoef,
-                    inv_kw, soiling)
+                    inv_kw, soiling, "tou", float(p["pr"]))
                 yr0 = load_storage.simulate_months(
                     months, daily, profile, cap_b, pw_b, ec, ed, smin, smax,
                     False, tou, float(p["capacity"]), noct, tcoef,
-                    inv_kw, soiling)
+                    inv_kw, soiling, "tou", float(p["pr"]))
                 self._day_result = yr["months_detail"][0]["day"]
                 self._months_result = yr
                 pv_daily = yr["pv_year_kwh"] / 365.0
             else:
                 pv = load_storage.solar_daily_curve(
                     float(p["capacity"]), float(p["hours"]), float(p["pr"]))
+                # 连续 365 天模拟并结转 SOC（此前是「每天满电起算 ×365」，
+                # 实测会高估储能年套利收益约 25%）。_day_result 仍取第 1 天供画曲线。
                 day = load_storage.simulate_day(
                     load, pv, price, cap_b, pw_b, ec, ed, smin, smax,
                     enabled, tou)
                 self._day_result = day
                 self._months_result = None
-                yr = load_storage.annualize(day)
-                yr0 = load_storage.annualize(load_storage.simulate_day(
+                yr = load_storage.annualize_days(
                     load, pv, price, cap_b, pw_b, ec, ed, smin, smax,
-                    False, tou))
+                    enabled, tou, "tou")
+                yr0 = load_storage.annualize_days(
+                    load, pv, price, cap_b, pw_b, ec, ed, smin, smax,
+                    False, tou, "tou")
                 pv_daily = sum(pv)
 
             batt_income = yr["arbitrage"] - yr0["arbitrage"]
@@ -4872,17 +4925,22 @@ class LoadStoragePanel(QWidget):
             self._batt_income = batt_income
             self._eco = eco
 
-            # 系统损失拆解
+            # 系统损失拆解（与实算对账：末值应等于 yr['pv_year_kwh']）
             theory = yr.get("theoretical_kwh")
-            if theory is None:
+            if theory is None or theory <= 0:
                 theory = (float(p["capacity"]) * float(p["hours"])
                           * float(p["pr"]))
             tf = 1.0
             if months and theory > 0:
                 tf = max(0.0, 1.0 - float(yr.get("temp_loss_kwh") or 0.0) / theory)
+            # PR 作为「系统效率」一项扣减（1-PR），灰尘用用户输入值；
+            # 线损/逆变器/失配/可用率已含在 PR 内，对账模式下不再重复扣。
             self._waterfall = solar_model.loss_waterfall(
                 theory, temp_factor=tf,
-                clipping_ratio=float(yr.get("clipping_ratio") or 0.0))
+                clipping_ratio=float(yr.get("clipping_ratio") or 0.0),
+                losses={"pr": max(0.0, 1.0 - float(p["pr"])),
+                        "soiling": max(0.0, min(1.0, soiling))},
+                system_loss=True)
 
             # 核心对比（纯光伏 vs 加储能）
             if months:
@@ -4918,7 +4976,7 @@ class LoadStoragePanel(QWidget):
                     p, months_cmp, daily, profile, tou, cap_b, pw_b, ec, ed,
                     smin, smax, float(p["capacity"]), noct, tcoef, inv_kw,
                     soiling, float(self.sp_batt_cost.value()),
-                    float(self.sp_batt_cycles.value()))
+                    float(self.sp_batt_cycles.value()), float(p["pr"]))
                 self._render_strategy_table()
             except Exception:
                 self._strategies = None
@@ -4941,10 +4999,12 @@ class LoadStoragePanel(QWidget):
         """季节口径下的「纯光伏 vs 加储能」对比（复用统一 IRR 入口）。"""
         y_pv = load_storage.simulate_months(
             months, daily, profile, cap_b, pw_b, ec, ed, smin, smax, False,
-            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling)
+            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling, "tou",
+            float(p["pr"]))
         y_bt = load_storage.simulate_months(
             months, daily, profile, cap_b, pw_b, ec, ed, smin, smax, True,
-            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling)
+            tou, float(p["capacity"]), noct, tcoef, inv_kw, soiling, "tou",
+            float(p["pr"]))
         return load_storage._compare_payload(
             p, y_pv, y_bt, cap_b * float(self.sp_batt_cost.value()))
 

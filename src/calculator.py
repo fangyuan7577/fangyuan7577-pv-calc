@@ -71,6 +71,69 @@ def static_payback(investment, net_incomes) -> Optional[float]:
     return None
 
 
+DEFAULT_DISCOUNT_RATE = 0.06   # 默认折现率（用于 NPV / 动态回收期），可在界面/报告调整
+
+
+def npv(investment, net_incomes, rate: float = DEFAULT_DISCOUNT_RATE) -> Optional[float]:
+    """净现值 NPV(元)：-I + Σ net_t/(1+r)^t，t 从 1 开始（年末）。
+
+    rate 为折现率（小数，如 0.06 表示 6%）。rate <= -1 视为非法返回 None。
+    """
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if r <= -1.0:
+        return None
+    pv = sum(ni / (1.0 + r) ** t for t, ni in enumerate(net_incomes, start=1))
+    return pv - float(investment)
+
+
+def dynamic_payback(investment, net_incomes,
+                    rate: float = DEFAULT_DISCOUNT_RATE) -> Optional[float]:
+    """动态回收期(年)：折现后累计现金流首次 ≥ 投资，线性插值。无法回收返回 None。
+
+    与静态回收期的区别：把每年净收益按折现率折现后再累计（更保守）。
+    """
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if investment <= 0 or r <= -1.0:
+        return None
+    cumulative = 0.0
+    for i, ni in enumerate(net_incomes):
+        prev = cumulative
+        disc = ni / (1.0 + r) ** (i + 1)
+        cumulative += disc
+        if cumulative >= investment:
+            if disc <= 0:
+                return None
+            return i + (investment - prev) / disc
+    return None
+
+
+def lcoe(investment, opex, generations,
+         rate: float = DEFAULT_DISCOUNT_RATE) -> Optional[float]:
+    """平准化度电成本 LCOE(元/kWh)。
+
+    LCOE = (投资 + Σ 运维ₜ/(1+r)^t) / (Σ 发电量ₜ/(1+r)^t)
+    运维按每年 opex 计（当前模型运维恒定）。发电量折现之和 <= 0 时返回 None。
+    """
+    try:
+        r = float(rate)
+    except (TypeError, ValueError):
+        return None
+    if r <= -1.0 or investment < 0:
+        return None
+    pv_cost = float(investment) + sum(
+        float(opex) / (1.0 + r) ** t for t in range(1, len(generations) + 1))
+    pv_gen = sum(g / (1.0 + r) ** t for t, g in enumerate(generations, start=1))
+    if pv_gen <= 0:
+        return None
+    return pv_cost / pv_gen
+
+
 def calculate_irr(investment, net_incomes) -> Optional[float]:
     """IRR，无法求解返回 None"""
     if investment <= 0 or not net_incomes:
@@ -203,8 +266,15 @@ def compute_project(p: dict, peak_temp_c: Optional[float] = None) -> dict:
     取代此前三处各自重复的「发电量→净收益→回收期→IRR→现金流」五步流程。
 
     p 需含：capacity/hours/pr/d1/d2/years/price/opex/investment
-    返回：gens / nets / cum / payback / irr / irr_pct，以及首末年的派生值。
+    peak_temp_c: 当地日均最高温(℃)，用于温度折损。调用方显式传入时优先；
+                 未传(默认 None)时回退读取 p.get("peak_temp_c")，
+                 使主页面/报告导出/蒙特卡洛等多入口温度口径一致。
+    折现率：取 p.get("discount_rate")，缺省 DEFAULT_DISCOUNT_RATE（用于 NPV/动态回收期/LCOE）。
+    返回：gens / nets / cum / payback / irr / irr_pct / npv / dynamic_payback / lcoe
+          以及首末年的派生值。
     """
+    if peak_temp_c is None:
+        peak_temp_c = p.get("peak_temp_c")
     gens = yearly_generation(
         p["capacity"], p["hours"], p["pr"], p["d1"], p["d2"], p["years"],
         peak_temp_c=peak_temp_c)
@@ -213,6 +283,8 @@ def compute_project(p: dict, peak_temp_c: Optional[float] = None) -> dict:
     payback = static_payback(p["investment"], nets)
     irr = calculate_irr(p["investment"], nets)
     irr_pct = None if irr is None else irr * 100.0
+    rate = p.get("discount_rate")
+    rate = DEFAULT_DISCOUNT_RATE if rate is None else rate
     return {
         "gens": gens,
         "nets": nets,
@@ -220,6 +292,10 @@ def compute_project(p: dict, peak_temp_c: Optional[float] = None) -> dict:
         "payback": payback,
         "irr": irr,
         "irr_pct": irr_pct,
+        "npv": npv(p["investment"], nets, rate),
+        "dynamic_payback": dynamic_payback(p["investment"], nets, rate),
+        "lcoe": lcoe(p["investment"], p["opex"], gens, rate),
+        "discount_rate": rate,
         "first_gen": gens[0],
         "total_gen": sum(gens),
         "first_net": nets[0],

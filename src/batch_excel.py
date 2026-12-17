@@ -134,11 +134,12 @@ def _to_float(value, default: float | None = None) -> float | None:
 
 def _build_params(name: str, capacity, hours, price,
                   investment, opex, years,
-                  pr=None, d1=None, d2=None) -> dict | None:
+                  pr=None, d1=None, d2=None, peak_temp_c=None) -> dict | None:
     """把一行原始单元格组装成参数字典；必填缺失返回 None。
 
     这是 Excel 与 CSV 两条导入路径共用的唯一组装逻辑，避免两处各写一遍。
     pr/d1/d2 为可选：表格里若有对应列则采用其值，否则回落到软件默认值。
+    peak_temp_c 为可选「日均最高温(℃)」：有则做温度折损，无则不做（与主页面未联网时一致）。
     """
     name = str(name).strip() if name is not None else ""
     cap = _to_float(capacity)
@@ -162,6 +163,7 @@ def _build_params(name: str, capacity, hours, price,
     d1_v = _DEFAULTS["d1"] if d1_v is None else d1_v
     d2_v = _to_float(d2, _DEFAULTS["d2"])
     d2_v = _DEFAULTS["d2"] if d2_v is None else d2_v
+    pk = _to_float(peak_temp_c, None)
 
     return {
         "name": name,
@@ -174,6 +176,8 @@ def _build_params(name: str, capacity, hours, price,
         "investment": inv,
         "opex": opx,
         "years": years_i,
+        # 可选温度：仅当表格提供时带回，供 compute_project 做温度折损
+        "peak_temp_c": pk,
     }
 
 
@@ -190,6 +194,9 @@ _HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "pr": ("系统效率pr", "pr", "系统效率"),
     "d1": ("首年衰减率(%)", "首年衰减率", "首年衰减", "d1"),
     "d2": ("后续年衰减率(%)", "后续年衰减率", "后续衰减", "d2"),
+    # 可选列：日均最高温（用于温度折损，与主页面/报告口径一致；缺省不折损）
+    "peak_temp_c": ("日均最高温(℃)", "日均最高温", "最高气温(℃)", "最高气温",
+                    "peak_temp_c", "peak_temp"),
 }
 
 
@@ -254,6 +261,8 @@ def read_csv_rows(in_path: str | Path) -> list[dict]:
         "investment": ("总投资(元)", "总投资", "investment"),
         "opex": ("年运维成本(元)", "年运维成本", "运维成本", "opex"),
         "years": ("测算年限(年)", "测算年限", "年限", "years"),
+        "peak_temp_c": ("日均最高温(℃)", "日均最高温", "最高气温(℃)",
+                        "最高气温", "peak_temp_c"),
     }
 
     def pick(row, key):
@@ -267,7 +276,7 @@ def read_csv_rows(in_path: str | Path) -> list[dict]:
         p = _build_params(
             pick(row, "name"), pick(row, "capacity"), pick(row, "hours"),
             pick(row, "price"), pick(row, "investment"), pick(row, "opex"),
-            pick(row, "years"))
+            pick(row, "years"), peak_temp_c=pick(row, "peak_temp_c"))
         if p is not None:
             params_list.append(p)
     return params_list
@@ -334,9 +343,10 @@ def read_rows(in_path: str | Path) -> tuple[list[dict], list[str]]:
             pr = cell_of(cells, "pr", 7)
             d1 = cell_of(cells, "d1", 8)
             d2 = cell_of(cells, "d2", 9)
+            peak_temp_c = cell_of(cells, "peak_temp_c", 10)
         else:
             name, cap, hrs, pri, inv, opx, yrs = padded[:7]
-            pr = d1 = d2 = None
+            pr = d1 = d2 = peak_temp_c = None
 
         name = str(name).strip() if name is not None else ""
         if not name:
@@ -344,7 +354,7 @@ def read_rows(in_path: str | Path) -> tuple[list[dict], list[str]]:
             continue
 
         p = _build_params(name, cap, hrs, pri, inv, opx, yrs,
-                          pr=pr, d1=d1, d2=d2)
+                          pr=pr, d1=d1, d2=d2, peak_temp_c=peak_temp_c)
         if p is None:
             errors.append(
                 f"第 {excel_row} 行（{name}）：装机容量/等效满发小时/电价缺失或非法，已跳过")
