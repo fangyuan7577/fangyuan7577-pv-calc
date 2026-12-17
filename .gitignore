@@ -46,3 +46,10 @@ dist/
 .idea/
 .DS_Store
 Thumbs.db
+
+# ===== 过程文档（临时审查/调试笔记，不入库）=====
+# 正式归档请放 docs/audit/ 并显式提交；根目录散落的临时报告默认忽略。
+*审查报告*.md
+*_临时*.md
+!docs/audit/*.md
+

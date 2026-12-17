@@ -1,0 +1,18 @@
+# pyproject.toml —— 项目开发工具配置（不用于 pip 安装）
+# 说明：本项目以 src/ 为源码目录，运行入口 src/main_window.py；依赖见 src/requirements*.txt。
+# 测试配置仍以 src/pytest.ini 为准（pytest 会优先读取它）。
+
+[tool.ruff]
+line-length = 100
+target-version = "py313"
+# 源码在 src/；不检查构建产物
+extend-exclude = ["build", "dist", ".venv", "src/__pycache__"]
+
+[tool.ruff.lint]
+# 保守起步：只启用明显问题（语法错误、未定义名、未使用导入/变量），避免一次性海量告警
+select = ["E9", "F63", "F7", "F82"]
+
+[tool.black]
+line-length = 100
+target-version = ["py313"]
+extend-exclude = "/(build|dist|venv)/"

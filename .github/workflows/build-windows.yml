@@ -36,10 +36,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
+      - name: Install dependencies (runtime + test)
         run: |
           python -m pip install --upgrade pip
           pip install -r src/requirements-lock.txt
+          pip install -r src/requirements-dev.txt
 
       - name: Run unit tests
         env:
@@ -69,11 +70,11 @@ jobs:
         with:
           python-version: "3.13"
 
-      - name: Install dependencies
+      - name: Install dependencies (runtime + build)
         run: |
           python -m pip install --upgrade pip
           pip install -r src/requirements-lock.txt
-          pip install pyinstaller
+          pip install -r src/requirements-build.txt
 
       - name: Build with PyInstaller
         run: pyinstaller --clean --noconfirm pyinstaller.spec

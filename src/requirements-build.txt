@@ -1,0 +1,9 @@
+# 打包依赖：在 requirements.txt 基础上额外安装（PyInstaller 及其钩子）。
+# 用法：pip install -r src/requirements.txt -r src/requirements-build.txt
+-r requirements.txt
+
+# --- 打包 ---
+pyinstaller==6.11.1
+pyinstaller-hooks-contrib==2026.10
+altgraph==0.17.5
+setuptools==84.2.1

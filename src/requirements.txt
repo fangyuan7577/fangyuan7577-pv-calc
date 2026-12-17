@@ -1,13 +1,37 @@
-# Python 3.13 验证通过（Linux 开发 + Windows 打包同版本）
+# 运行时依赖（锁版本）—— 打包 exe 与最终用户运行只需要这些。
+# Python 3.13 验证通过（Linux 开发 + Windows 打包同版本）。
+# 说明：本文件不含测试(pytest)与打包(pyinstaller)工具，保证 CI 构建 exe 时
+# 不会把测试/构建工具打进包，从而减小体积。
+# 开发/测试请装 requirements-dev.txt；打包请另装 requirements-build.txt。
+
+# --- 科学计算 / 图表 ---
+numpy==2.5.5
 numpy-financial==1.0.0
-PySide6==6.8.0.2
 matplotlib==3.9.2
+contourpy==1.4.0
+cycler==0.12.1
+fonttools==4.69.1
+kiwisolver==1.5.1
+packaging==26.4
+pyparsing==3.3.3
+python-dateutil==4.0.0
+
+# --- GUI ---
+PySide6==6.8.0.2
+PySide6_Addons==6.8.0.2
+PySide6_Essentials==6.8.0.2
+shiboken6==6.8.0.2
+
+# --- 网络（Open-Meteo 气象）---
 requests==2.34.2
 certifi==2026.11.20
 charset-normalizer==3.5.3
 idna==3.22
 urllib3==2.8.0
-pytest==8.3.3
-pyinstaller==6.11.1
+
+# --- Excel / 二维码 / 图像 ---
 openpyxl==3.1.5
+et_xmlfile==2.0.0
 qrcode==8.2
+pillow==13.0.0
+tzdata==2026.6
