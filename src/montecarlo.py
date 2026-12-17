@@ -65,8 +65,13 @@ def _sample(rng: random.Random, base: float, pct: float, dist: str,
     - triangular：峰值=base，下限=base*(1-pct/100)，上限=base*(1+pct/100)；
     - uniform：在上下限之间均匀取值。
     采样值天然被限制在区间内，不做额外统计截断，仅用 lo_clamp 做保正下限。
+
+    特例：base 本身 <= 0（如总投资填 0）时直接返回 base，不走 lo_clamp。
+    否则 0 会被抬高到 lo_clamp（如 1.0 元），算出天文数字 IRR 而不是按「无解」跳过。
     """
-    if pct <= 0 or base <= 0:
+    if base <= 0:
+        return base
+    if pct <= 0:
         v = base
     else:
         frac = pct / 100.0

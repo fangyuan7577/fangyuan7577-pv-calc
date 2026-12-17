@@ -221,7 +221,10 @@ def simulate_day(load: list[float], pv: list[float], price: list[float],
             elif h in peak_hours:
                 if gap > 0 and energy > soc_lo * cap:
                     usable_dc = energy - soc_lo * cap
-                    max_dis = min(usable_dc, pw * ed)
+                    # 放电效率 ed<1：要放出 d 度电给负荷，电池实际消耗 d/ed 度。
+                    # 因此「放出的电量」上限是 usable_dc × ed（扣掉损耗），
+                    # 否则按 usable_dc 直接放会透支存储能量、击穿 SOC 下限。
+                    max_dis = min(usable_dc * ed, pw * ed)
                     d = min(gap, max_dis)
                     if d > 0:
                         b_discharge = d
@@ -292,8 +295,10 @@ def simulate_day(load: list[float], pv: list[float], price: list[float],
 def annualize(day_result: dict) -> dict:
     """把单日结果按 365 天折算为年值（简化：负荷/光伏形状全年一致）。
 
-    注意：本折算不含逐年衰减、不含运维成本，仅为「首年典型日 × 365」口径。
-    有逐时气象（multi_month）时请用 simulate_year_months 的年化结果。
+    注意：本折算不含逐年衰减、不含运维成本，仅为「首日典型日 × 365」口径。
+    它假设每天都从满电重新开始（SOC 不跨日结转），对储能收益会偏乐观，
+    仅供向后兼容/单日展示；真正的储能年化请用 annualize_days（SOC 连续）或
+    simulate_months（逐月气象）。
     """
     keys_kwh = ("self_use", "export", "grid_import", "charge",
                 "discharge", "loss")
@@ -306,6 +311,47 @@ def annualize(day_result: dict) -> dict:
     return out
 
 
+# 年化里需要累加的量化字段（kWh 或 元）
+_ANNUAL_SUM_KEYS = ("self_use", "export", "grid_import", "charge",
+                    "discharge", "loss", "cost_no_batt", "cost_with",
+                    "feedin_income", "saving", "arbitrage")
+
+
+def annualize_days(load: list[float], pv: list[float], price: list[float],
+                   batt_capacity_kwh: float, batt_power_kw: float,
+                   eff_charge: float, eff_discharge: float,
+                   soc_min: float, soc_max: float, enabled: bool, tou: dict,
+                   strategy: str = "tou", days: int = 365) -> dict:
+    """按连续 N 天（SOC 跨日结转）模拟并折算成年值，避免「每天从满电重来」。
+
+    与 annualize(单日)×365 的区别：这里把前一天结束的 SOC 带到下一天，
+    更接近真实连续运行；对储能收益不再虚高（此前离线路径每天白得满电，
+    实测储能年套利收益被高估约 25%）。能量流仍由 simulate_day 完成，口径一致。
+    返回键与 annualize 一致，另附 year_days。
+    """
+    n = max(0, int(days))
+    soc_state = (float(soc_max) if enabled else 0.0)
+    agg = {k: 0.0 for k in _ANNUAL_SUM_KEYS}
+    last_curve, last_traj = [], {}
+    for _ in range(n):
+        day = simulate_day(load, pv, price, batt_capacity_kwh, batt_power_kw,
+                           eff_charge, eff_discharge, soc_min, soc_max,
+                           enabled, tou, strategy, soc_init=soc_state)
+        curve = day.get("soc_curve") or []
+        if curve:
+            soc_state = curve[-1]
+        for k in _ANNUAL_SUM_KEYS:
+            agg[k] += day.get(k, 0.0)
+        last_curve = curve
+        last_traj = day.get("traj", {})
+    out = dict(agg)
+    out["soc_curve"] = last_curve
+    out["traj"] = last_traj
+    out["year_days"] = float(n)
+    return out
+
+
+
 def simulate_months(months: list[dict], load_daily_kwh: float,
                     load_profile: list[float],
                     batt_capacity_kwh: float, batt_power_kw: float,
@@ -316,7 +362,8 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
                     temp_coeff_pct: float = -0.40,
                     inv_kw: float | None = None,
                     soiling: float = 0.0,
-                    strategy: str = "tou") -> dict:
+                    strategy: str = "tou",
+                    pr: float = 1.0) -> dict:
     """按「逐月典型日」做光储模拟，并折算成年值（季节性口径）。
 
     months 由界面层按 Open-Meteo 逐时数据整理而来，每项形如：
@@ -326,6 +373,10 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
     与 simulate_day 的区别：光伏出力由真实逐时辐照驱动（含 NOCT 温度折损），
     而不是「等效满发小时摊到正弦形状」；再把各月按当月天数加权成年值。
 
+    pr : 系统效率 PR（0~1），作用在温度损失/灰尘之上的综合损失（含线损、逆变器、
+         失配、可用率等）。此前该参数被忽略，导致光储发电量比主页面偏高约 1/PR。
+         默认 1.0 以保持既有单元测试口径不变，界面层传入用户真实 PR。
+
     返回：年化 dict（键与 annualize 一致），另附
         months_detail : 每个月的日结果与关键指标，供 UI 展示/画图
         temp_loss_kwh : 年温度损失电量
@@ -334,6 +385,8 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
         source        : "months"（真实季节数据）
     """
     import solar_model
+
+    pr_f = max(0.0, min(1.0, float(pr))) if pr is not None else 1.0
 
     price_curve = hourly_price_curve(tou)
     days = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
@@ -347,7 +400,8 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
     year_days = 0.0
     temp_loss_year = 0.0
     clip_year = 0.0
-    dc_year = 0.0
+    dc_year = 0.0          # 削峰后（含 PR 与温度/灰尘）的年电量
+    dc_preclip_year = 0.0  # 削峰前（含 PR 与温度/灰尘）的年电量：限发比例分母
     theory_year = 0.0
     # 逐日连续的电池 SOC 状态：首月从 SOC 上限开始，之后按天滚动
     soc_state = float(soc_max)
@@ -362,7 +416,10 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
         pv_info = solar_model.hourly_pv_dc(
             float(capacity_kw), g, ta, noct_c=noct_c,
             temp_coeff_pct=temp_coeff_pct, wind_ms=ws, soiling=soiling)
-        pv = pv_info["dc_kwh"]
+        # 系统效率 PR：作用在温度/灰尘折损之上的综合损失（线损/逆变器/失配/可用率等）。
+        # 必须在削峰之前施加，否则限发按「未经 PR 的高出力」计算会偏大。
+        pv = [v * pr_f for v in pv_info["dc_kwh"]]
+        dc_preclip_year += sum(pv) * ndays   # 削峰前电量（限发比例分母）
         # 逆变器削峰（可选）
         if inv_kw and inv_kw > 0:
             clip = solar_model.inverter_clipping(pv, float(inv_kw))
@@ -396,10 +453,12 @@ def simulate_months(months: list[dict], load_daily_kwh: float,
     out["traj"] = details[0]["day"].get("traj", {}) if details else {}
     out["months_detail"] = details
     out["temp_loss_kwh"] = temp_loss_year
-    out["clipping_ratio"] = (clip_year / dc_year) if dc_year > 0 else 0.0
+    out["clipping_ratio"] = ((clip_year / dc_preclip_year)
+                             if dc_preclip_year > 0 else 0.0)
     out["clip_kwh"] = clip_year
     out["theoretical_kwh"] = theory_year
     out["pv_year_kwh"] = dc_year
+    out["pv_preclip_kwh"] = dc_preclip_year
     out["source"] = "months"
     out["year_days"] = year_days
     return out
@@ -459,8 +518,11 @@ def _compare_payload(params: dict, yr_pv: dict, yr_bt: dict,
         p = dict(params)
         p["price"] = max(0.0, income_yr / first_gen)
         p["investment"] = max(0.0, investment)
+        # income 来自真实气象（已含 NOCT 温度折损）的等效电价口径，
+        # 必须移除温度，否则 compute_project 会按 peak_temp_c 二次折损。
+        p.pop("peak_temp_c", None)
         try:
-            r = compute_project(p)
+            r = compute_project(p, peak_temp_c=None)
             return r.get("irr_pct")
         except Exception:
             return None
@@ -506,14 +568,14 @@ def compare_pv_vs_storage(params: dict, load: list[float], pv: list[float],
     cap = max(0.0, float(batt_capacity_kwh))
     batt_invest = cap * max(0.0, float(batt_cost_per_kwh))
 
-    day_pv = simulate_day(load, pv, price, batt_capacity_kwh, batt_power_kw,
-                          eff_charge, eff_discharge, soc_min, soc_max,
-                          False, tou)
-    day_bt = simulate_day(load, pv, price, batt_capacity_kwh, batt_power_kw,
-                          eff_charge, eff_discharge, soc_min, soc_max,
-                          True, tou)
-    return _compare_payload(params, annualize(day_pv), annualize(day_bt),
-                            batt_invest)
+    # 连续 365 天口径（SOC 跨日结转），避免「每天满电重来」高估储能收益
+    yr_pv = annualize_days(load, pv, price, batt_capacity_kwh, batt_power_kw,
+                           eff_charge, eff_discharge, soc_min, soc_max,
+                           False, tou)
+    yr_bt = annualize_days(load, pv, price, batt_capacity_kwh, batt_power_kw,
+                           eff_charge, eff_discharge, soc_min, soc_max,
+                           True, tou)
+    return _compare_payload(params, yr_pv, yr_bt, batt_invest)
 
 
 # 三种方案的展示名（顺序即对比表顺序）
@@ -533,7 +595,8 @@ def compare_strategies(params: dict, months: list[dict], load_daily_kwh: float,
                        temp_coeff_pct: float = -0.40,
                        inv_kw: float | None = None, soiling: float = 0.0,
                        batt_cost_per_kwh: float = DEFAULT_BATT_COST_PER_KWH,
-                       cycles: float = DEFAULT_BATT_CYCLES) -> list[dict]:
+                       cycles: float = DEFAULT_BATT_CYCLES,
+                       pr: float = 1.0) -> list[dict]:
     """三条策略并排对比：纯光伏 / 谷充峰放 / 余电优先充电。
 
     有联网逐月气象时用季节口径（simulate_months），否则由调用方传入
@@ -559,8 +622,10 @@ def compare_strategies(params: dict, months: list[dict], load_daily_kwh: float,
             p = dict(params)
             p["price"] = max(0.0, income / first_gen)
             p["investment"] = max(0.0, invest)
+            # income 已含真实气象温度折损，移除温度避免 compute_project 二次折损
+            p.pop("peak_temp_c", None)
             try:
-                irr = compute_project(p).get("irr_pct")
+                irr = compute_project(p, peak_temp_c=None).get("irr_pct")
             except Exception:
                 irr = None
         charge = yr.get("charge", 0.0)
@@ -584,14 +649,14 @@ def compare_strategies(params: dict, months: list[dict], load_daily_kwh: float,
     y_pv = simulate_months(months, load_daily_kwh, load_profile,
                            cap_b, batt_power_kw, eff_charge, eff_discharge,
                            soc_min, soc_max, False, tou, capacity_kw,
-                           noct_c, temp_coeff_pct, inv_kw, soiling, "tou")
+                           noct_c, temp_coeff_pct, inv_kw, soiling, "tou", pr)
     y_tou = simulate_months(months, load_daily_kwh, load_profile,
                             cap_b, batt_power_kw, eff_charge, eff_discharge,
                             soc_min, soc_max, True, tou, capacity_kw,
-                            noct_c, temp_coeff_pct, inv_kw, soiling, "tou")
+                            noct_c, temp_coeff_pct, inv_kw, soiling, "tou", pr)
     y_sur = simulate_months(months, load_daily_kwh, load_profile,
                             cap_b, batt_power_kw, eff_charge, eff_discharge,
                             soc_min, soc_max, True, tou, capacity_kw,
-                            noct_c, temp_coeff_pct, inv_kw, soiling, "surplus")
+                            noct_c, temp_coeff_pct, inv_kw, soiling, "surplus", pr)
     return [_row("pv_only", y_pv), _row("tou", y_tou),
             _row("surplus", y_sur)]

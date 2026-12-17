@@ -28,6 +28,7 @@ DEFAULT_LOSSES = {
     "inverter": 0.03,   # 逆变器转换效率损失 3%（≈97% 效率）
     "availability": 0.01,   # 系统可用率损失 1%（检修/故障停机）
     "mismatch": 0.01,   # 组件失配/串并联损失 1%
+    "pr": 0.0,          # 系统效率 PR（0~1，作为综合损失比例 = 1-PR）：与实算联动时用
     "clipping": 0.0,    # 限发（削峰）损失：由容配比模型动态计算，占位
 }
 
@@ -39,6 +40,7 @@ LOSS_LABELS = {
     "inverter": "逆变器效率",
     "mismatch": "组件失配",
     "availability": "可用率",
+    "pr": "系统效率PR",
     "clipping": "限发（削峰）",
 }
 
@@ -64,7 +66,12 @@ def cell_temperature(ambient_c: float, irradiance_wm2: float,
         noct = float(noct_c)
         wind = max(0.0, float(wind_ms))
     except (TypeError, ValueError):
-        return max(0.0, float(ambient_c or 0.0))
+        # 兜底：环境温度非法时退回 0。这里不能再直接写 float(ambient_c)，
+        # 否则遇到非数字字符串会二次抛 ValueError（兜底自己先崩了）。
+        try:
+            return max(0.0, float(ambient_c))
+        except (TypeError, ValueError):
+            return 0.0
     rise = max(0.0, (noct - 20.0)) / 800.0 * g          # 组件相对环境的温升
     if wind > 0:
         # 风冷修正：最多削掉一半温升
@@ -140,8 +147,9 @@ def hourly_pv_dc(capacity_kw: float, irradiance_wm2: list[float],
         g_sum += g
         tf_weighted += tf * g
     avg_tf = (tf_weighted / g_sum) if g_sum > 0 else 1.0
-    # 温度损失电量 = 理想 - 含温度折损但含灰尘前的电量（灰尘另计）
-    temp_loss = ideal_sum * (1.0 - avg_tf) * soil_f
+    # 温度损失电量 = 理想 ×(1-温度折损系数)，不含灰尘（灰尘是独立损失项，
+    # 若乘 soil_f 会让瀑布图温度被多扣、与实算电量对不上账）
+    temp_loss = ideal_sum * (1.0 - avg_tf)
     return {
         "dc_kwh": dc,
         "cell_c": cells,
@@ -203,11 +211,17 @@ def dc_ac_ratio(capacity_kw: float, inv_kw: float) -> float | None:
 
 def loss_waterfall(theoretical_kwh: float, losses: dict | None = None,
                    temp_factor: float = 1.0,
-                   clipping_ratio: float = 0.0) -> dict:
+                   clipping_ratio: float = 0.0,
+                   system_loss: bool = False) -> dict:
     """系统损失拆解（瀑布图数据）。
 
     theoretical_kwh 为「温度前」的理论发电量（= 容量 × 辐照/1000 累计）。
-    依次扣减：温度 → 灰尘 → 线损 → 逆变器 → 失配 → 可用率 → 限发。
+    依次扣减：温度 → 灰尘 → 线损 → 逆变器 → 失配 → 可用率 → 系统效率PR → 限发。
+
+    system_loss=True 时进入「与实算对账」模式：线损/逆变器/失配/可用率清零
+    （这几项的综合效果由「系统效率PR」一项代表），配合调用方传入
+    losses={"pr": 1-PR, "soiling": 灰尘率}，可使 final_kwh 精确等于
+    光储实算的年发电量，避免「图与摘要对不上账」。
 
     返回：
       steps : [{key,label,pct,loss_kwh,remain_kwh}]，按扣减顺序
@@ -218,12 +232,17 @@ def loss_waterfall(theoretical_kwh: float, losses: dict | None = None,
     l = dict(DEFAULT_LOSSES)
     if losses:
         l.update({k: v for k, v in losses.items() if k in l})
+    # 与实算对账模式：PR 已包含线损/逆变器/失配/可用率的综合损失，
+    # 这几项不能重复扣，统一清零（由「系统效率PR」一项代表）。
+    if system_loss:
+        for k in ("wiring", "inverter", "mismatch", "availability"):
+            l[k] = 0.0
     # 温度与限发用实测值覆盖
     l["temp"] = max(0.0, min(1.0, 1.0 - float(temp_factor)))
     l["clipping"] = max(0.0, min(1.0, float(clipping_ratio)))
 
     order = ["temp", "soiling", "wiring", "inverter", "mismatch",
-             "availability", "clipping"]
+             "availability", "pr", "clipping"]
     remain = max(0.0, float(theoretical_kwh))
     start = remain
     steps = []
